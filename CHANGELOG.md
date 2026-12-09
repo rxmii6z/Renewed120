@@ -1,5 +1,43 @@
 # Changelog
 
+## v0.83
+
+Fixes from a review of the whole mod, toward a stable version.
+
+### Fixed
+- **Wheels shaking and sinking on sand** (cars, bikes, trucks), mostly seen with SilentPatch, whose higher frame
+  rate means more frames between two steps: the game pushes the wheels into the sand by a fixed amount each time a
+  vehicle is prepared for drawing, so the frames between two steps showed them one push deeper than the step's own
+  frame. They now show the step's state.
+- **Pause menu map zooming badly again, and the camera getting old mouse moves, after CheatMenu was opened**:
+  closing CheatMenu writes the game's own mouse call back and removed the mod's. The mod now puts it back, and leaves
+  the mouse alone while CheatMenu holds it.
+- **No frame cap and "0 fps" in the developer menu** when something else takes Direct3D's device creation before
+  the mod: Windows does it after a 16-bit video mode was picked once in the game's menu (a hidden compatibility fix,
+  see the README's Troubleshooting to remove it). The frame cap now hooks the game's device afterwards.
+- **Too much dust and smoke from the wheels** (sand, dirt, grass, water spray, exhaust) at a high frame rate: vehicles
+  add them each time they are prepared for drawing, so on every drawn frame (six times the game's amount at 180 fps).
+  Like the sparks, only the step's frame adds them now, spread over the next frames.
+- **Possible crash after loading a save** or starting a new game: sparks and dust waiting for their frame when the
+  game was paused were given afterwards to effect systems the load had destroyed. Everything the mod keeps from the
+  last steps is now put back and forgotten when the world is rebuilt.
+- **Changes made by other mods undone** (a trainer setting CJ's health, CheatMenu repairing the car...): the physics
+  guard put back the vehicles' and peds' values at the end of each frame drawn between two steps, undoing what other
+  mods changed while drawing. It now does so as soon as the 3D scene is drawn, before the HUD.
+- **Resolution picked in the game's menu lost at the next start** with `DesktopResolution=1`: changing it in the menu
+  now writes `DesktopResolution=0`, so that choice is kept.
+- **Crash at start with another exe** (Steam, 1.01): the mod now checks for 1.0 US, and otherwise writes it in the log
+  and does nothing.
+- **Arms of a cyclist shaking again** with more than 16 bikes on screen.
+- Exclusive fullscreen on a second monitor: a device reset checked the refresh rates of the first monitor.
+
+### Changed
+- `LogicHz` is limited to 20-30: at 15 a step was longer than the game itself allows, above 30 the original game's high
+  frame rate bugs came back.
+- The developer menu is off by default (`DevMenu=1` to use it), its key can be changed (`DevMenuKey`: F9 is also
+  SA-COOP's key) and Enter no longer works in it (it also got CJ in and out of a vehicle): Home/End change a line.
+- When another mod also hooks a water, spark or water cannon call, the mod no longer mixes up the call sites.
+
 ## v0.82
 
 Two fixes for menus found after v0.81.

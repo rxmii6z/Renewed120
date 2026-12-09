@@ -14,12 +14,12 @@ frame rate (as high as your monitor) without breaking the game.
 **Display**
 - uses the monitor's refresh rate instead of the fixed 60 Hz (`RefreshRateFix`, `ForceHz`)
 - borderless windowed fullscreen, no mode switch or black flash (`WindowMode`)
-- starts at the resolution of your desktop (`DesktopResolution`)
+- starts at the resolution of your desktop; a resolution picked in the game's menu is kept (`DesktopResolution`)
 - the game's own 30 fps frame limiter is turned off (`NoFrameLimiter`)
 - precise frame cap: automatic (monitor refresh rate), a fixed value or no cap (`FpsCap`)
 
 **Simulation / rendering split**
-- game logic at a fixed rate (`LogicHz`, 30 by default), each step simulating exactly the same time (`FixedStep`)
+- game logic at a fixed rate (`LogicHz`, 20 to 30, 30 by default), each step simulating exactly the same time (`FixedStep`)
 - interpolation between two simulation steps (`Interpolate`) of:
   - the camera, in game and in cutscenes (camera cuts are detected and not blended)
   - vehicles and their parts: wheels, doors, suspension, bike handlebars and forks (`VehicleParts`)
@@ -44,14 +44,16 @@ frame rate (as high as your monitor) without breaking the game.
 - sounds updated once per simulation step like the original game, on the frame after the step, instead of on every drawn frame: 1-2 ms saved per frame in dense traffic (`AudioAtLogicRate`)
 
 **Developer tools**
-- in-game developer menu on **F9**: toggle every feature live and save the settings to the ini (`DevMenu`)
+- in-game developer menu, off by default (`DevMenu=1`), on **F9** or another key (`DevMenuKey`): toggle every feature
+  live and save the settings to the ini
 - log file (`Log`) and optional telemetry CSV with FPS, frame times, the time of each step of the frame and the time spent in the mod (`Telemetry`, off by default)
 
 Every option is explained in [Renewed120.ini](Renewed120.ini). Changes per version: [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
-- GTA San Andreas **1.0 US** exe (the memory addresses are for that version only)
+- GTA San Andreas **1.0 US** exe (the memory addresses are for that version only: with another exe, such as the
+  Steam one, the mod writes it in `Renewed120.log` and does nothing)
 - [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader)
 - works alongside SilentPatch and DXVK (d3d9)
 
@@ -59,6 +61,21 @@ Every option is explained in [Renewed120.ini](Renewed120.ini). Changes per versi
 
 Download the zip from the [releases](https://github.com/rxmii6z/Renewed120/releases) and extract `Renewed120.asi` and
 `Renewed120.ini` next to `gta_sa.exe`.
+
+## Troubleshooting
+
+- **No frame cap, "0 fps" in the developer menu, the window not borderless**: if a 16-bit video mode was ever picked
+  in the game's menu, Windows may add the compatibility fix `DWM8And16BitMitigation` to `gta_sa.exe`. It does not show
+  in the exe's Properties > Compatibility tab, but it takes over Direct3D's device creation. The mod still hooks the
+  frame cap afterwards (the log says `Present hooked afterwards`), but the borderless window and refresh rate are not
+  applied. To remove it, run in PowerShell (the second command as administrator), with the path of your `gta_sa.exe`:
+
+  ```powershell
+  Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers' -Name 'C:\Games\GTA San Andreas\gta_sa.exe'
+  Remove-ItemProperty -Path 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers' -Name 'C:\Games\GTA San Andreas\gta_sa.exe'
+  ```
+
+  Then keep to 32-bit video modes in the game's menu.
 
 ## Video
 
