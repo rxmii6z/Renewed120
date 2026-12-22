@@ -37,7 +37,7 @@ frame rate (as high as your monitor) without breaking the game.
 - moving fog drifts at the game's speed whatever the frame rate (`SmoothFog`)
 - also smooth on every frame: camera zoom, mirrors, the sky, birds, helicopter searchlights, broken glass, fire truck water jets, props held by peds
 - sparks, wheel dust and debris come out as a steady stream that follows the car, not as one burst per simulation step; spark streaks no longer stretch when the camera turns (`SmoothSparks`)
-- rain, heat haze, the fade-in of loaded models, water cannon spray, lens flares, plane trails and the lock-on triangles run at the game's speed whatever the frame rate (`EffectTiming`)
+- rain, heat haze, the fade-in of loaded models, water cannon spray, lens flares, plane trails, clouds, mission timer flashes and the lock-on triangles run at the game's speed whatever the frame rate (`EffectTiming`)
 - the sun and the shadows it casts move smoothly as the time of day passes (`SmoothSun`)
 - map models and LODs loaded from disk as fast as in the original game (`StreamEveryFrame`)
 

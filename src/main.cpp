@@ -595,8 +595,10 @@ void SetHudStep() {
     step = (float(whole) + 0.25f) * 0.05f;
     g_hudStepOn = true;
 }
+void UpdateEffectStep();
 void __cdecl HookedRender2d() {
     FlushGuard();
+    UpdateEffectStep();
     SetHudStep();
     Telemetry::Stamp(Telemetry::M_HudStart);
     g_origRender2d();
@@ -970,6 +972,7 @@ constexpr uintptr_t ADDR_LoadRequestedModels = 0x40E3A0, ADDR_GameState = 0xC8D4
 bool g_streamEveryFrame = true;
 bool g_effectTiming = true;   // ini EffectTiming, see "effects that move a fixed amount per drawn frame"
 void UpdateFadeStep();
+void UpdateEffectStep();
 extern bool g_camOwed, g_camOwedPrev;
 
 // ---- lights and shadows added by the simulation -------------------------------------------------------------------
@@ -1076,6 +1079,7 @@ void __cdecl HookedPreRender() {
     g_skipSandSink = g_logicHz > 0 && g_renderOnly;   // see "wheels sinking into sand"
     g_dustCounter = g_logicHz > 0 && g_renderOnly ? 1 : *reinterpret_cast<const uint32_t*>(ADDR_FrameCtrW);   // see PatchDustEvent
     UpdateFadeStep();
+    UpdateEffectStep();
     PreRenderBody();
     g_skipSandSink = false;
     // What is drawn from here on (sky, clouds, screen effects, HUD) moves by the time step: this frame's share of it.
@@ -1949,6 +1953,159 @@ void __cdecl HookedStreakRender() {
         }
     }
 }
+// ---- counters moved once per drawn frame --------------------------------------------------------------------------
+// Whole-number counters only move on the frame of a tick, the others by the frame's share of a tick.
+bool g_effectTick = true;       // this frame ran a tick
+float g_effectShare = 1.0f;     // the share of a tick it stands for
+float g_uvStep = 0.0f, g_cloudStep = 0.0f;
+constexpr uintptr_t ADDR_CloudSpeed = 0x8D5390;
+void UpdateEffectStep() {
+    const bool split = g_logicHz > 0;
+    g_effectTick = !(split && g_renderOnly);
+    g_effectShare = split ? g_drawShare : 1.0f;
+    g_uvStep = (split ? g_tickStep : *reinterpret_cast<const float*>(ADDR_TimeStepF)) * g_effectShare;
+    g_cloudStep = *reinterpret_cast<const float*>(ADDR_CloudSpeed) * g_effectShare;
+}
+// Replaces `size` bytes of code by a call (or a jump) to `stub`, padded with NOPs.
+bool PatchCode(const char* what, uintptr_t site, const uint8_t* expect, size_t size, void* stub, bool jump = false) {
+    auto* p = reinterpret_cast<uint8_t*>(site);
+    DWORD old;
+    if (std::memcmp(p, expect, size) != 0) { Log("%s patch: unexpected code at %08X, skipped", what, unsigned(site)); return false; }
+    if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return false;
+    p[0] = jump ? 0xE9 : 0xE8;
+    *reinterpret_cast<int32_t*>(p + 1) = int32_t(reinterpret_cast<uintptr_t>(stub) - (site + 5));
+    for (size_t i = 5; i < size; ++i) p[i] = 0x90;
+    VirtualProtect(p, size, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, size);
+    return true;
+}
+// Points a float operand at `now` instead of `was`.
+bool PatchOperand(const char* what, uintptr_t operand, uintptr_t was, float* now) {
+    auto* p = reinterpret_cast<uintptr_t*>(operand);
+    DWORD old;
+    if (*p != was) { Log("%s patch: unexpected code at %08X, skipped", what, unsigned(operand)); return false; }
+    if (!VirtualProtect(p, 4, PAGE_EXECUTE_READWRITE, &old)) return false;
+    *p = reinterpret_cast<uintptr_t>(now);
+    VirtualProtect(p, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 4);
+    return true;
+}
+// Rain grain (0x704FD2): its strength moves by 1 towards the rain's.
+__declspec(naked) void RainGrainStub() {
+    __asm {
+        cmp byte ptr [g_effectTick], 0
+        je skip
+        fld dword ptr ds:[0xC81324]
+        push 0x704FD8
+        ret
+    skip:
+        push 0x705016
+        ret
+    }
+}
+// Flash of the photo camera (0x721C10): 20 steps, the counter in ecx is raised right after.
+__declspec(naked) void PhotoFlashStub() {
+    __asm {
+        mov ecx, dword ptr ds:[0xC7C710]
+        cmp byte ptr [g_effectTick], 0
+        jne done
+        dec ecx
+    done:
+        ret
+    }
+}
+// Removed objects fade out (CObject::PreRender, 0x59FDF3): 16 less opacity.
+__declspec(naked) void ObjectFadeStub() {
+    __asm {
+        sub eax, g_fadeStep
+        jns done
+        xor eax, eax
+    done:
+        ret
+    }
+}
+// New mission timers and counters flash for 50 steps (0x58B353, 0x58B4E3).
+__declspec(naked) void HudFlashStub() {
+    __asm {
+        cmp byte ptr [g_effectTick], 0
+        je same
+        inc ax
+    same:
+        cmp ax, 50
+        ret
+    }
+}
+// Odd job messages slide in and out (0x58D077, 0x58D0FE). ST(0) = the move, 0xBAA39C = the place.
+__declspec(naked) void SlideInStub() {
+    __asm {
+        fmul g_effectShare
+        fld dword ptr ds:[0xBAA39C]
+        ret
+    }
+}
+__declspec(naked) void SlideOutStub() {
+    __asm {
+        fmul g_effectShare
+        fsubr dword ptr ds:[0xBAA39C]
+        ret
+    }
+}
+// Runway light at the edge of the radar (0x587590).
+__declspec(naked) void RunwayStub() {
+    __asm {
+        cmp byte ptr [g_effectTick], 0
+        je skip
+        add bp, 100
+        movsx edx, bp
+        push 0x587597
+        ret
+    skip:
+        push 0x5875FD
+        ret
+    }
+}
+// Flickering lights (CEntity::ProcessLightsForEntity, 0x6FCED4) take a random brightness: the same during a whole tick.
+constexpr uintptr_t SITE_LightRand = 0x6FCED4;
+void* g_origLightRand = nullptr;
+int __cdecl LightRand(uint32_t effect, uint32_t entity) {
+    uint32_t h = (effect * 2654435761u) ^ (entity * 2246822519u) ^ (g_ticks * 3266489917u);
+    h = (h ^ (h >> 15)) * 2246822519u;
+    return int((h >> 16) & 0x7FFF);
+}
+__declspec(naked) void HookedLightRand() {   // esi = the light, ebp = its entity
+    __asm {
+        push ebp
+        push esi
+        call LightRand
+        add esp, 8
+        ret
+    }
+}
+void InstallEffectCounters() {
+    static const uint8_t grain[6] = {0xD9, 0x05, 0x24, 0x13, 0xC8, 0x00}, photo[6] = {0x8B, 0x0D, 0x10, 0xC7, 0xC7, 0x00};
+    static const uint8_t fade[7] = {0x83, 0xE8, 0x10, 0x79, 0x02, 0x33, 0xC0};
+    static const uint8_t timer[6] = {0x66, 0x40, 0x66, 0x3D, 0x32, 0x00}, counter[5] = {0x40, 0x66, 0x3D, 0x32, 0x00};
+    static const uint8_t slideIn[6] = {0xD9, 0x05, 0x9C, 0xA3, 0xBA, 0x00}, slideOut[6] = {0xD8, 0x2D, 0x9C, 0xA3, 0xBA, 0x00};
+    static const uint8_t runway[7] = {0x66, 0x83, 0xC5, 0x64, 0x0F, 0xBF, 0xD5};
+    int n = 0;
+    n += PatchCode("rain grain", 0x704FD2, grain, sizeof grain, &RainGrainStub, true);
+    n += PatchCode("photo flash", 0x721C10, photo, sizeof photo, &PhotoFlashStub);
+    n += PatchCode("object fade-out", 0x59FDF3, fade, sizeof fade, &ObjectFadeStub);
+    n += PatchCode("timer flash", 0x58B353, timer, sizeof timer, &HudFlashStub);
+    n += PatchCode("counter flash", 0x58B4E3, counter, sizeof counter, &HudFlashStub);
+    n += PatchCode("odd job message", 0x58D077, slideIn, sizeof slideIn, &SlideInStub);
+    n += PatchCode("odd job message", 0x58D0FE, slideOut, sizeof slideOut, &SlideOutStub);
+    n += PatchCode("runway light", 0x587590, runway, sizeof runway, &RunwayStub, true);
+    n += PatchOperand("clouds", 0x716750, ADDR_CloudSpeed, &g_cloudStep) && PatchOperand("clouds", 0x716768, ADDR_CloudSpeed, &g_cloudStep);
+    n += HookCall(SITE_LightRand, reinterpret_cast<void*>(&HookedLightRand), &g_origLightRand, EXPECT_Rand);
+    Log("counters moved once per drawn frame: %d of 10 at the game's speed", n);
+}
+// Animated textures (casino signs...): CEntity::PreRender advances them by the time step (0x532D82), which is not the
+// frame's share there (PreRenderBody).
+void PatchAnimatedTextures() {
+    if (g_logicHz > 0 && PatchOperand("animated textures", 0x532D84, ADDR_TimeStepF, &g_uvStep)) Log("animated textures at the game's speed");
+}
+
 void InstallEffectTiming() {
     if (!g_effectTiming || g_logicHz <= 0) return;
     const bool streak = HookCall(SITE_StreakRender, reinterpret_cast<void*>(&HookedStreakRender), reinterpret_cast<void**>(&g_origStreakRender), EXPECT_StreakRender);
@@ -1959,6 +2116,7 @@ void InstallEffectTiming() {
     const bool flare = HookCall(SITE_FlareRand, reinterpret_cast<void*>(&HookedFlareRand), &g_origFlareRand, EXPECT_Rand);
     Log("effects at the game's speed: rain=%d heat haze=%d lock-on=%d (turn speed=%d) model fade-in=%d lens flares=%d plane trails=%d helicopter alert=%d", int(rain), int(haze), int(lock1 && lock2), int(lock1 && lock2 && PatchLockOnTurn()),
         int(PatchModelFade()), int(flare), int(streak), int(PatchDustEvent()));
+    InstallEffectCounters();
 }
 
 // ---- moving fog -------------------------------------------------------------------------------------------------
@@ -2964,6 +3122,7 @@ void Init(HMODULE self) {
     if (g_logicHz > 0 && PatchSandSink()) Log("wheels sink into sand once per tick");
     g_effectTiming = GetPrivateProfileIntW(L"Renewed120", L"EffectTiming", 1, ini) != 0;
     InstallEffectTiming();
+    PatchAnimatedTextures();
     if (g_logicHz > 0 &&
         HookCall(SITE_Restart[0], reinterpret_cast<void*>(&HookedRestart<0>), reinterpret_cast<void**>(&g_origRestart[0]), EXPECT_Restart) &&
         HookCall(SITE_Restart[1], reinterpret_cast<void*>(&HookedRestart<1>), reinterpret_cast<void**>(&g_origRestart[1]), EXPECT_Restart) &&

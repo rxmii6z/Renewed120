@@ -27,7 +27,10 @@ the game's code; those that were real here are fixed below, with separate code.
 - **Models that just loaded** appeared too suddenly (4 times too fast at 120 fps): they fade in over half a second again.
 - **Heat haze** stopped rising and shimmered too fast.
 - **Water cannons** (fire truck, SWAT tank) made more spray at higher frame rates.
-- **Lens flares** flickered too fast.
+- **Lens flares** and a few flickering lights flickered too fast.
+- **Animated textures** (casino signs, waterfalls) moved too fast: 3.5 times at 180 fps.
+- **Rain grain, high clouds, the flash of a photo and removed objects fading out** ran once per drawn frame, 6 times too
+  fast at 180 fps.
 - **Escalators**: the steps moved backwards for a moment twice a second.
 - **Jetpack nozzles** and the **end of the planes' wingtip trails** still moved at 30 fps.
 - **Things turning very fast** (a car rolling over, thrown objects) did not turn evenly.
@@ -36,6 +39,9 @@ the game's code; those that were real here are fixed below, with separate code.
 - **Cars and people** could shake slightly in rare cases.
 
 #### HUD and menus
+- **New mission timers and counters** stopped flashing too soon, and **odd job messages** slid in and out too fast (6 times
+  at 180 fps).
+- **Runway light on the radar** moved too fast at the edge of the radar.
 - **Zone and vehicle names, help boxes and messages** stayed on screen too long (15% at 144 fps).
 - **Pause menu map**: moving and zooming with the keys or the stick now has the same speed at any frame rate.
 - **Menu sliders** (brightness, volumes...) ran to the end at once when held with the mouse.
@@ -61,8 +67,8 @@ the game's code; those that were real here are fixed below, with separate code.
 ### Added
 - **`SteadyStreetLamps`** (off by default): stops the broken street lamps from flickering, mostly in Las Venturas. The
   original game does it too, at any frame rate.
-- **`EffectTiming`** (on by default): rain, heat haze, model fade-in, water cannon spray, lock-on triangles, lens flares
-  and wingtip trails at the game's speed. Set it to 0 if another mod already changes them.
+- **`EffectTiming`** (on by default): rain, heat haze, model fade-in, water cannon spray, lock-on triangles, lens flares,
+  wingtip trails and the other effects counted per drawn frame at the game's speed. Set it to 0 if another mod already changes them.
 - The version number is in the log and in the file's properties, for easier bug reports.
 
 ### Changed
