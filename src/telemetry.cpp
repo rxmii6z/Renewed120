@@ -146,12 +146,16 @@ LARGE_INTEGER g_profSec;
 
 void WriteAcc(double real, const char* kind, const Acc& a) {
     if (!a.n) return;
-    char buf[900]; int len = snprintf(buf, sizeof buf, "P,%.2f,%s,frames=%u,avgMs=%.2f,maxMs=%.2f", real, kind, a.n, a.total / a.n, a.maxTotal);
-    for (int k = 0; k <= M_Count; ++k) len += snprintf(buf + len, sizeof buf - len, ",%s=%.2f", kSeg[k], a.seg[k] / a.n);
-    len += snprintf(buf + len, sizeof buf - len, " | worst:");
-    for (int k = 0; k <= M_Count; ++k) len += snprintf(buf + len, sizeof buf - len, " %s=%.2f", kSeg[k], a.worst[k]);
-    snprintf(buf + len, sizeof buf - len, "\n");
-    Write("%s", buf);
+    char buf[900]; size_t len = 0;
+    auto add = [&](const char* fmt, auto... args) {   // cut at the end of the buffer
+        const int n = snprintf(buf + len, sizeof buf - len, fmt, args...);
+        if (n > 0) len = size_t(n) < sizeof buf - len ? len + n : sizeof buf - 1;
+    };
+    add("P,%.2f,%s,frames=%u,avgMs=%.2f,maxMs=%.2f", real, kind, a.n, a.total / a.n, a.maxTotal);
+    for (int k = 0; k <= M_Count; ++k) add(",%s=%.2f", kSeg[k], a.seg[k] / a.n);
+    add(" | worst:");
+    for (int k = 0; k <= M_Count; ++k) add(" %s=%.2f", kSeg[k], a.worst[k]);
+    Write("%s\n", buf);
 }
 }  // namespace
 

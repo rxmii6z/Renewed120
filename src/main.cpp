@@ -1,13 +1,11 @@
 // Renewed120 - high frame rate for GTA San Andreas 1.0 US.
 //
-// - Direct3D9 (works with a DXVK d3d9.dll too): the monitor's refresh rate instead of the fixed 60 Hz, borderless
-//   windowed fullscreen, precise frame cap.
-// - Logic/render split: the game is simulated LogicHz times per second, the frames drawn in between show a blend
-//   of the last two simulated states (interp.cpp), with fixes for the game systems that assumed one drawn frame
-//   per simulated one (water, shadows, particles, physics state touched while drawing...).
-// - Developer menu (F9) and optional telemetry.
+// - Direct3D9: the monitor's refresh rate instead of 60 Hz, borderless window, precise frame cap.
+// - Logic/render split: the game is simulated LogicHz times per second, the frames in between show a blend of the last
+//   two states (interp.cpp), with fixes for the systems that assumed one drawn frame per simulated one.
+// - Developer menu and optional telemetry.
 //
-// Minimal D3D9 declarations are repeated here on purpose: no DirectX SDK is needed.
+// The few D3D9 declarations needed are repeated here: no DirectX SDK required.
 #include <windows.h>
 #include <intrin.h>
 #include <cstring>
@@ -146,8 +144,7 @@ UINT ChooseHz(UINT adapter, const PresentParams* pp) {
     return best;  // 0 = no usable mode found, keep the game's value
 }
 
-// Borderless windowed fullscreen: the game asks for exclusive fullscreen, we turn it into a windowed
-// device and make the window a borderless popup covering the monitor (no mode switch, no black flash).
+// Borderless: the game asks for exclusive fullscreen, it gets a windowed device and a borderless window over the monitor.
 bool g_borderless = false;
 void Fix(UINT adapter, PresentParams* pp, const char* where) {
     if (!pp || !g_d3d) return;
@@ -190,10 +187,9 @@ void ApplyBorderless(HWND wnd, const PresentParams* pp) {
     ApplyFpsCap(wnd);
 }
 
-UINT g_adapter = 0;   // the game's device adapter (CreateDevice): Reset checks that screen's refresh rates, not the first one
-// The game's device (RwD3D9Device). The hooks are vtable slots, which every device of the same class shares (another
-// mod's hidden device; with a Windows compatibility fix on gta_sa.exe, the fix's own wrapper objects called that slot
-// thousands of times with other arguments): only the game's device, with real present parameters, is touched.
+UINT g_adapter = 0;   // the game's adapter (CreateDevice), for Reset
+// The game's device (RwD3D9Device). The hooks are vtable slots shared by every device of the same class (another mod's
+// hidden device, wrappers of a Windows compatibility fix): only the game's device, with real parameters, is touched.
 void* GameDevice() { return *reinterpret_cast<void* const*>(0xC97C28); }
 bool IsGameDevice(void* dev) { void* game = GameDevice(); return !game || dev == game; }
 HRESULT WINAPI HookedReset(void* dev, PresentParams* pp) {
@@ -207,18 +203,13 @@ HRESULT WINAPI HookedReset(void* dev, PresentParams* pp) {
 }
 
 // ---- logic / render split ----------------------------------------------------------------
-// GTA SA 1.0 US, inside Idle (0x53E920):
-//   0x53E968  call CTimer::Update   (0x561B10)  - advances game time + timestep
-//   0x53E981  call CGame::Process   (0x53BEE0)  - pads, world, AI, physics, scripts
-// Everything after is rendering. On "render only" frames we skip both calls, so the world is
-// only simulated LogicHz times per second while the screen is redrawn at the render cap.
+// Inside Idle (0x53E920): CTimer::Update, then CGame::Process, then the drawing. Frames without a tick ("render only")
+// skip the first two.
 constexpr uintptr_t SITE_TimerUpdate = 0x53E968, EXPECT_TimerUpdate = 0x561B10;
 constexpr uintptr_t SITE_GameProcess = 0x53E981, EXPECT_GameProcess = 0x53BEE0;
 constexpr uintptr_t ADDR_MenuActive  = 0xBA67A4;   // byte, non-zero while the frontend menu is up
 
-// Interpolation hook sites (also in Idle):
-//   0x53E9F9  call CRenderer::ConstructRenderList (0x5556E0) - entities blended just before
-//   0x53EA7E  call 0x53D7A0 (clear + RwCameraBeginUpdate)   - camera blended just before
+// Entities are blended just before CRenderer::ConstructRenderList, the camera just before the clear + RwCameraBeginUpdate.
 constexpr uintptr_t SITE_ConstructList = 0x53E9F9, EXPECT_ConstructList = 0x5556E0;
 constexpr uintptr_t SITE_CameraBegin   = 0x53EA7E, EXPECT_CameraBegin   = 0x53D7A0;
 
@@ -229,22 +220,20 @@ VoidFn g_origGameProcess = nullptr;
 VoidFn g_origConstructList = nullptr;
 CameraBeginFn g_origCameraBegin = nullptr;
 int    g_logicHz = 0;
+int    g_iniLogicHz = 0;   // LogicHz as read from the ini: saved back when the split is off because its hooks failed
 bool   g_interpolate = false;
 bool   g_renderOnly = false;
 LONGLONG g_lastTickQpc = 0, g_tickPeriodQpc = 1;
 unsigned g_ticks = 0;
 
-// The moment the frame being built will be shown. With the frame cap, Present is held until a fixed schedule
-// (see LimitFrame), so the scheduled time is known in advance: blending for it instead of "now" removes the
-// uneven steps of tick frames (they start later because the simulation runs first, but are shown on schedule).
+// When the frame being built will be shown. With the cap, Present waits for a fixed schedule (LimitFrame): blending for
+// that time instead of "now" keeps the steps even.
 LONGLONG g_nextPresentQpc = 0;
 LONGLONG FrameQpcNow() {
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     return ((g_fpsCap > 0 || g_vsync) && g_nextPresentQpc > now.QuadPart - g_tickPeriodQpc) ? g_nextPresentQpc : now.QuadPart;
 }
-// One time for the whole frame, taken when it starts (HookedTimerUpdate): without a frame cap or VSync the time was
-// read again at every use, so the entities, the camera, the skeletons and the effects of one frame were each blended
-// for a slightly later moment (the car shook against the camera when the frame took longer to build).
+// One time for the whole frame, taken when it starts: everything in it is blended for the same moment.
 LONGLONG g_frameQpc = 0;
 LONGLONG FrameQpc() { return g_frameQpc ? g_frameQpc : FrameQpcNow(); }
 float TickAlpha() {
@@ -267,8 +256,8 @@ bool HookCall(uintptr_t site, void* hook, void** origOut, uintptr_t expected) {
     return true;
 }
 
-// ---- water: CWaterLevel scrolls with ms_fTimeStep on every call and runs a periodic update on frame counter
-// 0x1d (mod 32). Both assume one call per simulated frame, so on render-only frames spread them out.
+// ---- water: CWaterLevel scrolls with ms_fTimeStep on every call and runs a periodic update when the frame counter is
+// 0x1d (mod 32). Both assume one call per simulated frame.
 constexpr uintptr_t SITE_WaterFn   = 0x6EB710;   // first instruction is "call 0x53C4B0"
 constexpr uintptr_t EXPECT_WaterFn = 0x53C4B0;
 constexpr uintptr_t ADDR_TimeStepF = 0xB7CB5C;
@@ -291,9 +280,7 @@ void RestoreWaterTiming() {
     g_waterSaved = false;
 }
 
-// The +1 above must only be seen by the water code: the HUD is hidden for one frame by stamping the frame counter
-// (0xB6EC40 == counter, idle camera, cutscenes...), so a counter left at +1 showed the HUD on the drawn frames of
-// one tick every 32 (a flicker every second). Called right after the water function returns.
+// Only the water code may see the counter at +1: the HUD hides itself for a frame by comparing it (0xB6EC40).
 void RestoreWaterCounter() {
     if (g_waterSaved) *reinterpret_cast<uint32_t*>(ADDR_FrameCtrW) = g_savedCtr;
 }
@@ -319,17 +306,13 @@ char __cdecl HookedWaterGate() {
 }
 
 // ---- game clock while drawing -------------------------------------------------------------------------------
-// Several things animate from CTimer::m_snTimeInMilliseconds, which only moves on simulated ticks: the height of the
-// waves (CWaterLevel, sin of the clock) and the spin of pickups (weapons, health, money...). On render-only frames
-// the clock is moved ahead by the share of the tick that elapsed, only around the draw code of these systems (nothing
-// stores the shifted value: they only read it), then put back.
+// Waves, pickups... animate from CTimer::m_snTimeInMilliseconds, which only moves on ticks. The clock is moved ahead by
+// the elapsed share of the tick around their draw code only, then put back.
 constexpr uintptr_t ADDR_TimeMs = 0xB7CB84;
 bool     g_smoothClock = true;
 bool     g_smoothFog = true;     // see HookedMovingFog
 uint32_t g_tickMs = 0, g_lastTickTimeMs = 0;   // game ms the last tick advanced the clock by
 uint32_t ClockAheadMs() {
-    // on the tick frame too: it is shown a little after the tick like the others (it stayed at the tick's time: one
-    // short step then one long step of the waves, pickups and wings, 30 times a second)
     if (!g_smoothClock || g_logicHz <= 0 || *reinterpret_cast<const uint8_t*>(ADDR_MenuActive)) return 0;
     const float a = TickAlpha();
     return uint32_t(float(g_tickMs) * a);
@@ -342,32 +325,34 @@ struct ClockShift {
     }
     ~ClockShift() { if (on) *reinterpret_cast<volatile uint32_t*>(ADDR_TimeMs) = saved; }
 };
-// CWaterLevel::RenderWater (0x6EF650, called at the three sites below) and the pickups' spin / glow, both called from
-// CObject's pre-render with the object: 0x455720 for every usual pickup (weapons, health, armour, money...) at
-// 0x536541, 0x4560E0 for a few special models at 0x536961.
+// CWaterLevel::RenderWater (three call sites), and the pickups' spin and glow, called from CObject's pre-render: 0x455720
+// for the usual ones, 0x4560E0 for a few special models.
 constexpr uintptr_t SITE_RenderWater1 = 0x53DD31, SITE_RenderWater2 = 0x53E004, SITE_RenderWater3 = 0x53E142, EXPECT_RenderWater = 0x6EF650;
 constexpr uintptr_t SITE_PickupFx = 0x536541, EXPECT_PickupFx = 0x455720;
 constexpr uintptr_t SITE_PickupFx2 = 0x536961, EXPECT_PickupFx2 = 0x4560E0;
-// One original per call site: if another mod has redirected one of them, it stays called from that site only.
+// One original per call site: another mod may have redirected only one of them.
 VoidFn g_origRenderWater[3] = {};
 void (__cdecl* g_origPickupFx)(void*) = nullptr;
 void (__cdecl* g_origPickupFx2)(void*) = nullptr;
 template <int I> void __cdecl HookedRenderWater() { ClockShift shift; g_origRenderWater[I](); }
 void __cdecl HookedPickupFx(void* ent) { ClockShift shift; g_origPickupFx(ent); }
 void __cdecl HookedPickupFx2(void* ent) { ClockShift shift; g_origPickupFx2(ent); }
-// Money dropped by peds (0x454E80, at 0x5361BE) and collectables: tags, horseshoes, oysters, snapshots (0x455E20, at
-// 0x536187) are turned by the same pre-render from the game clock, which only moves on ticks.
+// Money dropped by peds, and collectables (tags, horseshoes, oysters, snapshots): same pre-render, same clock.
 constexpr uintptr_t SITE_MoneyFx = 0x5361BE, EXPECT_MoneyFx = 0x454E80;
 constexpr uintptr_t SITE_CollectFx = 0x536187, EXPECT_CollectFx = 0x455E20;
 void (__cdecl* g_origMoneyFx)(void*) = nullptr;
 void (__cdecl* g_origCollectFx)(void*) = nullptr;
 void __cdecl HookedMoneyFx(void* ent) { ClockShift shift; g_origMoneyFx(ent); }
 void __cdecl HookedCollectFx(void* ent) { ClockShift shift; g_origCollectFx(ent); }
+// The jetpack's nozzles sway with the game clock (CTaskSimpleJetPack).
+constexpr uintptr_t SITE_JetPackDraw = 0x5E793E, EXPECT_JetPackDraw = 0x67F6A0;
+using JetPackDrawFn = void(__fastcall*)(void*, void*, void*);
+JetPackDrawFn g_origJetPackDraw = nullptr;
+void __fastcall HookedJetPackDraw(void* task, void* edx, void* ped) { ClockShift shift; g_origJetPackDraw(task, edx, ped); }
 
 // ---- car headlight patches on the ground ------------------------------------------------------------------
-// CShadows::StoreCarLightShadow picks the headlight patch of AI cars from "speed x ms_fTimeStep" (fmul at 0x70C679).
-// The time step is scaled down on render-only frames (water, PreRender guard), so the choice flipped every tick and
-// the patch jerked. That instruction reads this copy of the tick's step instead.
+// CShadows::StoreCarLightShadow picks the patch of AI cars from "speed x ms_fTimeStep" (0x70C679). That step is scaled
+// down on render-only frames, so the choice flipped every tick: the instruction reads the tick's step instead.
 float g_tickStep = 50.0f / 30.0f;
 bool PatchCarLightStep() {
     auto* p = reinterpret_cast<uint8_t*>(0x70C679);
@@ -380,13 +365,9 @@ bool PatchCarLightStep() {
     FlushInstructionCache(GetCurrentProcess(), p, 6);
     return true;
 }
-// Slow AI cars get their headlight patch as a cached static shadow (CShadows::StoreStaticShadow at 0x70C6E6), only
-// recomputed after the car moved a few cm: it crawled in jumps. The player's car always takes the per-frame path
-// (0x70C6F4); make every car take it ("je" at 0x70C68A -> "jmp").
-// Same for the car shadows (CShadows::StoreShadowForVehicle, 0x70BDA0): an AI car whose speed * CTimer::ms_fTimeStep
-// is small gets a cached static shadow (0x70C33F), only recomputed after it moved a few cm. On render-only frames the
-// time step is only the share of the tick (PreRender guard), so every AI car looked parked and its shadow stayed at
-// the tick position: 30 Hz. Make every car take the per-frame path like the player's car ("je" at 0x70C2C1 -> "jmp").
+// Slow AI cars get their headlight patch (0x70C6E6) and their shadow (CShadows::StoreShadowForVehicle, 0x70C33F) as a
+// cached static shadow, only redone after a few cm: they moved in jumps. Every car now takes the per-frame path of the
+// player's car ("je" at 0x70C68A and 0x70C2C1 -> "jmp").
 bool g_carShadowPatched = false, g_smoothCarShadows = true;
 void SetVehShadowPatch(bool on) {
     if (!g_carShadowPatched) return;
@@ -424,9 +405,8 @@ bool PatchCarLightAlwaysMoving() {
 }
 
 // ---- developer menu (DevMenuKey, F9 by default) ------------------------------------------------------------------
-// Drawn with the game's own CFont after Render2dStuff. Keys: DevMenuKey open/close, PgUp/PgDn select, Home/End change,
-// Home or End on "Save" writes the current values into Renewed120.ini. (Not Enter: by default it also gets CJ in and
-// out of a vehicle. F9 is also SA-COOP's key: DevMenuKey picks another one.)
+// Drawn with the game's CFont after Render2dStuff. PgUp/PgDn select, Home/End change (not Enter: CJ would get in or out
+// of a vehicle).
 constexpr uintptr_t SITE_Render2d = 0x53EB12, EXPECT_Render2d = 0x53E230;
 VoidFn g_origRender2d = nullptr;
 bool   g_devMenu = false;      // ini DevMenu
@@ -448,8 +428,7 @@ using FontF1 = void(__cdecl*)(float);
 using FontPrint = void(__cdecl*)(float, float, const char*);
 
 constexpr int FpsCaps[] = {0, -1, 60, 90, 120, 144, 165, 180, 240};   // 0 = auto, -1 = off
-// Logic rates the game can take: under 20 a step would be longer than the longest the game allows (3.0, CTimer at
-// 0x56197D/0x561998: FixedStep forced 3.33 at 15 Hz), above 30 the game's own high frame rate bugs come back.
+// Below 20 a step would be longer than CTimer allows (3.0), above 30 the game's own high frame rate bugs come back.
 constexpr int LogicRates[] = {20, 25, 30};
 constexpr int MinLogicHz = 20, MaxLogicHz = 30;
 template <size_t N> int CycleIndex(const int (&a)[N], int v, int dir) {
@@ -478,7 +457,7 @@ void SaveIni() {
     put(L"CutsceneSkeleton", Interp::CutsceneSkeleton()); put(L"WaterFix", g_waterRedo); put(L"StaticShadowFix", g_staticFix);
     put(L"SmoothFx", g_splitFx); put(L"StreamEveryFrame", g_streamEveryFrame); put(L"VehicleGuard", g_freezeVeh); put(L"SmoothSun", g_smoothSun); put(L"SmoothCarShadows", g_smoothCarShadows);
     put(L"SmoothClock", g_smoothClock); put(L"SmoothFog", g_smoothFog); put(L"CarStencilEachFrame", g_stencilFrame); put(L"SmoothSparks", g_smoothSparks);
-    put(L"FpsCap", g_fpsCapSetting); put(L"LogicHz", g_logicHz); put(L"CameraEveryFrame", g_camFrame);
+    put(L"FpsCap", g_fpsCapSetting); put(L"LogicHz", g_logicHz > 0 ? g_logicHz : g_iniLogicHz); put(L"CameraEveryFrame", g_camFrame);
 }
 
 // Menu lines in display order (the ini keys are written by SaveIni).
@@ -506,7 +485,8 @@ void MenuChange(int dir) {   // dir: -1 (Home) / +1 (End)
     case M_CarStencil: g_stencilFrame = !g_stencilFrame; break;
     case M_Stream: g_streamEveryFrame = !g_streamEveryFrame; break;
     case M_FpsCap: g_fpsCapSetting = FpsCaps[CycleIndex(FpsCaps, g_fpsCapSetting, dir)]; ApplyFpsCap(g_gameWnd); break;
-    case M_LogicHz: g_logicHz = LogicRates[CycleIndex(LogicRates, g_logicHz, dir)]; break;
+    // 0 = the split is off: its hooks may be missing, it cannot be turned on here
+    case M_LogicHz: if (g_logicHz > 0) g_logicHz = LogicRates[CycleIndex(LogicRates, g_logicHz, dir)]; break;
     case M_Save: SaveIni(); break;
     }
 }
@@ -591,28 +571,49 @@ void DrawMenu() {
     reinterpret_cast<VoidFn>(0x719840)();                // RenderFontBuffer: draw now
 }
 
-// Render2dStuff (0x53E230: HUD, radar, messages, script sprites) only draws 2D: the 3D scene that needed PreRender's
-// changes to the vehicles and peds is drawn. The physics guard puts them back here instead of at Present, so another
-// mod changing a ped or a vehicle from its own drawing (a trainer setting CJ's health, CheatMenu repairing the car:
-// plugin-sdk's drawing event, D3D EndScene/Present hooks) is no longer undone on the frames between two ticks.
+float g_drawShare = 1.0f;   // the share of a tick this drawn frame stands for (0..1; 1 = one tick or more)
+// The physics guard is put back before the HUD (Render2dStuff only draws 2D), not at Present: another mod changing a ped
+// or a vehicle from its own drawing hook is not undone.
 void FlushGuard();
+// The HUD counts its timers (0x58AA50-0x58FAE0) in whole ms per drawn frame, int(ms_fTimeStep x 20), and lost the rest:
+// texts stayed 15% too long at 144 fps. While it draws, the step is a whole number of ms (+ 0.25, so that the conversion
+// gives that number) and the rest goes to the next frame.
+bool g_hudStepOn = false;
+float g_stepBeforeHud = 0.0f;
+void RestoreHudStep() {
+    if (g_hudStepOn) *reinterpret_cast<float*>(ADDR_TimeStepF) = g_stepBeforeHud;
+    g_hudStepOn = false;
+}
+void SetHudStep() {
+    static double rest = 0.0;
+    if (g_logicHz <= 0 || g_hudStepOn || g_tickStep <= 0.0f) return;
+    const double ms = double(g_tickStep) * 20.0 * g_drawShare + rest;
+    const int whole = int(ms);
+    rest = ms - whole;
+    float& step = *reinterpret_cast<float*>(ADDR_TimeStepF);
+    g_stepBeforeHud = step;
+    step = (float(whole) + 0.25f) * 0.05f;
+    g_hudStepOn = true;
+}
 void __cdecl HookedRender2d() {
     FlushGuard();
+    SetHudStep();
     Telemetry::Stamp(Telemetry::M_HudStart);
     g_origRender2d();
     if (g_devMenu) DrawMenu();
     Telemetry::Stamp(Telemetry::M_HudEnd);
 }
 
-void RestoreSun();
 void RestoreFov();
 void RestoreTheCamera();
 void KeepMouseHook();
 void LateHookDevice();
 void __cdecl HookedTimerUpdate() {
     static LARGE_INTEGER freq, nextTick;
+    static LONGLONG lastFrame = 0;
     KeepMouseHook();
     LateHookDevice();
+    RestoreHudStep();
     g_frameQpc = FrameQpcNow();   // the time this frame is blended for, everywhere
     if (g_logicHz <= 0) { g_origTimerUpdate(); return; }   // split disabled after a partial hook failure
     if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
@@ -622,13 +623,22 @@ void __cdecl HookedTimerUpdate() {
 
     // Menus/loading always run the full original path.
     bool tick = menu != 0 || nextTick.QuadPart == 0;
-    // Otherwise tick when the next logic step is due at the time this frame is shown. (No tolerance: a tick run up
-    // to half a frame early showed its frame at "alpha 0" while it stood a little before the tick: one step of 1.5
-    // frames then one of 0.5, for as long as the frame and tick schedules stayed that close.)
+    // Otherwise a tick runs when it is due at the time this frame is shown. No tolerance: an early tick made uneven steps.
     if (!tick) tick = now.QuadPart >= nextTick.QuadPart;
+    // Frames as long as a tick (30 fps or less, a hitch): every frame is a tick of the time really elapsed, as in the
+    // original game. The 2 ms margin keeps a cap of 30 fps on one tick per frame; it is wider once in this mode, so that
+    // the mode does not flip back and forth.
+    const LONGLONG frameTime = lastFrame ? now.QuadPart - lastFrame : 0;
+    lastFrame = now.QuadPart;
+    g_drawShare = frameTime > 0 && frameTime < period ? float(double(frameTime) / double(period)) : 1.0f;
+    static bool slowMode = false;
+    slowMode = !menu && nextTick.QuadPart != 0 && frameTime >= period - period / (slowMode ? 6 : 16);
+    const bool slowFrame = slowMode;
+    if (slowFrame) tick = true;
     if (tick) {
+        const LONGLONG sinceTick = now.QuadPart - g_lastTickQpc;
         // Keep a fixed schedule; resync after hitches instead of fast-forwarding.
-        const LONGLONG sched = (nextTick.QuadPart == 0 || menu || now.QuadPart > nextTick.QuadPart + 2 * period)
+        const LONGLONG sched = (nextTick.QuadPart == 0 || menu || slowFrame || now.QuadPart > nextTick.QuadPart + 2 * period)
                                    ? now.QuadPart : nextTick.QuadPart;
         nextTick.QuadPart = sched + period;
         g_renderOnly = false;
@@ -636,7 +646,7 @@ void __cdecl HookedTimerUpdate() {
         const double t0 = Interp::NowUs();
         RestoreWaterTiming();
         FlushGuard();
-        if (g_interpolate && g_camFrame) Interp::KeepShownPlayerSkeleton();   // see CameraEveryFrame
+        if (g_interpolate && g_camFrame) Interp::KeepShownSkeletons();   // see CameraEveryFrame
         Interp::Restore();   // the simulation must see the real, latest state
         if (menu) Interp::Reset();   // a save may be loaded from the menu: see Interp::Reset
         RestoreSun();
@@ -651,15 +661,17 @@ void __cdecl HookedTimerUpdate() {
             g_tickMs = (g_lastTickTimeMs && now32 >= g_lastTickTimeMs && now32 - g_lastTickTimeMs < 200) ? now32 - g_lastTickTimeMs : 0;
             g_lastTickTimeMs = now32;
         }
-        // CTimer measures the real time since the previous tick, which wobbles by a few ms around the schedule;
-        // the blend assumes exactly one period per tick, so a wobbling step made moving things speed up and slow
-        // down every tick. Simulate exactly one period (keeping the game's time scale; pauses keep their 0 step).
+        // CTimer measures the real time since the last tick, which wobbles around the schedule. The blend assumes exactly
+        // one period per tick: simulate that (keeping the time scale; pauses keep their 0 step).
         if (g_fixedStep && !menu) {
             float& step = *reinterpret_cast<float*>(ADDR_TimeStepF);
             const float scale = *reinterpret_cast<const float*>(0xB7CB64);   // CTimer::ms_fTimeScale
-            const float want = (50.0f / float(g_logicHz)) * scale;
-            // only correct a small wobble: anything else (loading hitch, unknown time scale) stays as the game made it
-            if (step > 0.0f && scale > 0.0f && step > want * 0.6f && step < want * 1.4f) step = want;
+            const float want = (slowFrame ? float(50.0 * double(sinceTick) / double(freq.QuadPart)) : 50.0f / float(g_logicHz)) * scale;
+            // Only the wobble is corrected, a loading hitch or an unknown time scale stays as is. A tick runs up to one
+            // frame late, so the margin grows with the frame time.
+            const float wobble = g_drawShare + 0.25f > 0.4f ? g_drawShare + 0.25f : 0.4f;
+            if (step > 0.0f && scale > 0.0f && step > want * (wobble < 0.6f ? 1.0f - wobble : 0.4f) && step < want * (1.0f + wobble))
+                step = want < 3.0f ? want : 3.0f;   // 3: CTimer's own limit
         }
         g_tickStep = *reinterpret_cast<const float*>(ADDR_TimeStepF);
         const double t2 = Interp::NowUs();
@@ -671,16 +683,9 @@ void __cdecl HookedTimerUpdate() {
     }
 }
 
-// CStreaming::LoadRequestedModels: takes the finished disk reads and loads the models, one read per channel per call.
-// The game calls it from CStreaming::Update in CGame::Process, i.e. once per tick: at 30 ticks/s the map, LODs and
-// cars loaded several times slower than in the original game running at a high frame rate. It is called alone on
-// the frames without a tick (what the original game does on every frame; nothing else of Update runs).
 // ---- sun direction and sun shadows ------------------------------------------------------------------------------
-// CTimeCycle::Update (CGame::Process, once per tick) moves the sun with the game clock: it writes the direction to the
-// sun (CTimeCycle::m_VectorToSun, vec3[16]) and the shadow vectors derived from it (CShadows::CalcPedShadowValues:
-// front, side and displacement, float[16] each) in slot m_CurrentStoredValue. The shadows of peds, vehicles and
-// objects are oriented with them, so they turned by small steps at 30 Hz while time passes. Drawn frames get the
-// blend of the last two ticks' values (like the entities); the real values are put back before each tick.
+// CTimeCycle::Update moves the sun once per tick: the direction to it (m_VectorToSun) and the shadow vectors derived from
+// it (CShadows::CalcPedShadowValues), in slot m_CurrentStoredValue. Drawn frames get the blend of the last two ticks.
 constexpr uintptr_t ADDR_SunIndex = 0xB79FD0, ADDR_VectorToSun = 0xB7CA50;
 constexpr uintptr_t ADDR_SunShadow[6] = { 0xB79F90, 0xB79F50, 0xB79F10, 0xB79ED0, 0xB79E90, 0xB79E50 };
 struct SunState { int idx = -1; float v[9]{}; };   // vector to the sun, then the 6 shadow values
@@ -722,12 +727,9 @@ void ApplySun(float alpha) {
 }
 
 // ---- sparks (and the other effects the simulation emits) ---------------------------------------------------------
-// Collisions, scraping, bullets and wheels add their particles to the permanent effect systems of Fx_c (g_fx 0xA9AE00:
-// +0x24 exhaust smoke, +0x28 spark, +0x2C spark with blur, dust, debris, collision smoke, blood...) through
-// FxSystem_c::AddParticle (0x4AA440, thiscall: pos, vel, timeSince, FxPrtMult_c*, zRot, light, lightLimit, local;
-// ret 0x20). The simulation only runs on tick frames, so every tick dropped its whole burst at once: 30 bursts per
-// second however smooth the particles then move. The particles added during a tick are queued and released over the
-// following drawn frames (ReleaseParticles).
+// Collisions, scraping, bullets and wheels add particles to the permanent systems of Fx_c (g_fx 0xA9AE00) through
+// FxSystem_c::AddParticle (0x4AA440). They only do so on ticks, one burst at a time: the particles are queued and
+// released over the following drawn frames (ReleaseParticles).
 constexpr uintptr_t ADDR_AddParticle = 0x4AA440, ADDR_FxC = 0xA9AE00;
 constexpr int FxCSystems = 18;   // FxSystem_c* fields of Fx_c (+0x00..+0x44)
 struct FxMult { float f[7]; };   // FxPrtMult_c: colour (rgba), size, size variation, life
@@ -735,30 +737,24 @@ using AddParticleFn = void(__thiscall*)(void*, float*, float*, float, FxMult*, f
 struct QueuedPrt {
     void* sys; float pos[3], vel[3], timeSince; FxMult mult; bool hasMult;
     float zRot, light, lightLimit; uint32_t local;
-    float due;               // release time in ticks (g_prtTick + share of the tick), given at the first release
+    double due;              // release time in ticks (g_prtTick + share of the tick)
     bool spark, assigned;
-    uint8_t* veh; float rel[3];   // spark on a car: place in the car's frame, put back on the car as shown when released
+    uint8_t* veh; float rel[3];   // spark on a car: its place in the car's frame
 };
-AddParticleFn g_origAddParticle = nullptr;   // trampoline (the first 5 bytes of the function, then a jump back)
+AddParticleFn g_origAddParticle = nullptr;   // trampoline
 bool g_smoothSparks = true, g_inTick = false;
-bool IsSparkSystem(const void* sys) {
-    const uintptr_t v = reinterpret_cast<uintptr_t>(sys);
-    return v && (v == *reinterpret_cast<const uintptr_t*>(0xA9AE28) || v == *reinterpret_cast<const uintptr_t*>(0xA9AE2C));
-}
 bool IsFxCSystem(const void* sys) {
     const uintptr_t* f = reinterpret_cast<const uintptr_t*>(ADDR_FxC);
     for (int i = 0; i < FxCSystems; ++i) if (f[i] == reinterpret_cast<uintptr_t>(sys)) return true;
     return false;
 }
 
-// Fx_c::AddSparks (0x49F040, thiscall pos, dir, force, count, across xyz, blur, spread, life; ret 0x28) is the only
-// user of the spark systems. Its entry is already hooked by another mod, so its 8 call sites are hooked instead.
-// - It spreads the sparks of one call along "across" x step, but that is not always the car's move (scraping, CPhysical
-//   friction at 0x545953, passes another direction): the sparks did not leave from the car as shown. The car is found
-//   instead (nearest vehicle < 8 m), AddSparks gets no "across", and each spark is kept in that car's frame.
-// - CVehicle::AddSingleWheelParticles (0x6DE880, rims on the road) calls it from the vehicles' PreRender (0x6AB136..,
-//   CBike 0x6BD38C, CBmx 0x6C0AFD), which runs on every drawn frame here with the wheel contact of the last tick: 6
-//   times the sparks, piled on one spot. Sparks from PreRender only count on the tick frame (g_inPreRender).
+// Fx_c::AddSparks (0x49F040), the only user of the spark systems. Another mod may hook its entry: its 8 call sites are
+// hooked instead.
+// - It spreads the sparks along "across" x step, not always the car's move: each spark is kept in the frame of the
+//   nearest car (< 8 m) instead.
+// - CVehicle::AddSingleWheelParticles (0x6DE880) calls it from the vehicles' PreRender, so on every drawn frame: those
+//   sparks only count on the tick frame (g_inPreRender).
 using AddSparksFn = void(__thiscall*)(void*, float*, float*, float, int, float, float, float, uint32_t, float, float);
 constexpr uintptr_t EXPECT_AddSparks = 0x49F040;
 constexpr uintptr_t SITES_AddSparks[] = { 0x475D67, 0x49F498, 0x545953, 0x59E1DB, 0x61D1A9, 0x6A6E8E, 0x6DB6C1, 0x6DEB5A };
@@ -821,11 +817,8 @@ void* const HookedAddSparksFns[NumSparkSites] = {
     reinterpret_cast<void*>(&HookedAddSparks<6>), reinterpret_cast<void*>(&HookedAddSparks<7>)};
 
 // The motion streak of a spark (FxPrimBP render 0x4A2C40, mode 2) is its move relative to the camera over one step:
-// (pos - camera now) - (pos - velocity x CTimer::ms_fTimeStep (0x4A30F9) - camera before), "camera before" being
-// TheCamera.m_mCameraMatrixOld's position (0xB6FA14, read at 0x4A318E/9B/A8). Both were per tick: the time step is
-// only a share of it on render-only frames (water, PreRender guard), and the old camera only changed per tick while the
-// shown camera moves every frame, so turning the camera fast stretched every spark more and more until the next tick.
-// Both now cover one drawn frame: g_streakStep, and the camera of the previous drawn frame (g_prevCam).
+// ms_fTimeStep (0x4A30F9) and TheCamera.m_mCameraMatrixOld (read at 0x4A318E/9B/A8), both per tick. They now cover one
+// drawn frame: g_streakStep and g_prevCam.
 float g_streakStep = 50.0f / 30.0f;
 float g_prevCam[3] = {};
 void UpdateStreakStep() {
@@ -877,15 +870,17 @@ constexpr int MaxQueuedPrt = 4096;
 QueuedPrt g_prtQueue[MaxQueuedPrt];
 int g_prtCount = 0;
 uint32_t g_prtRand = 0x2545F491u;
-int g_prtTick = 0;            // ticks run so far: release times are g_prtTick + the share of the next tick shown
+int g_prtTick = 0;            // ticks run so far
 float g_sparkSpread = 2.0f;   // ticks over which the sparks of one tick come out
+// The water cannons add a fixed amount of spray per draw call (CWaterCannon::Render): kept on the tick frames only.
+bool g_dropFx = false;
 void __fastcall HookedAddParticle(void* sys, void*, float* pos, float* vel, float timeSince, FxMult* mult,
                                   float zRot, float light, float lightLimit, uint32_t local) {
-    // Particles added from PreRender (sparks of rims on the road; dust, sand, grass, water spray and exhaust smoke of
-    // the wheels, CAutomobile::AddWheelDirtAndWater 0x6AA290...) come from the state of the last tick, but PreRender
-    // runs on every drawn frame: 6 times the dust at 180 fps. Only the tick frame's count, spread over the next frames.
+    if (g_dropFx) return;
+    // Added from PreRender (sparks of rims; dust, sand, water spray and exhaust smoke of the wheels), which runs on every
+    // drawn frame: only the tick frame's count, spread over the next frames.
     const bool preRenderFx = g_inPreRender && IsFxCSystem(sys);
-    if (preRenderFx && g_renderOnly && g_smoothSparks && g_logicHz > 0) return;   // only once per tick, see g_inPreRender
+    if (preRenderFx && g_renderOnly && g_smoothSparks && g_logicHz > 0) return;
     if (!g_smoothSparks || !(g_inTick || preRenderFx) || g_logicHz <= 0 || g_prtCount >= MaxQueuedPrt || !pos || !vel ||
         *reinterpret_cast<const uint8_t*>(ADDR_MenuActive) || !IsFxCSystem(sys)) {
         g_origAddParticle(sys, pos, vel, timeSince, mult, zRot, light, lightLimit, local);
@@ -900,7 +895,7 @@ void __fastcall HookedAddParticle(void* sys, void*, float* pos, float* vel, floa
     q.zRot = zRot; q.light = light; q.lightLimit = lightLimit; q.local = local;
     q.spark = g_inSparks;
     q.assigned = false;
-    q.due = 0.0f;
+    q.due = 0.0;
     q.veh = nullptr;
     if (q.spark && VehicleAlive(g_sparkVeh)) {
         const float* m = reinterpret_cast<const float*>(*reinterpret_cast<uint8_t* const*>(g_sparkVeh + 0x14));
@@ -910,16 +905,14 @@ void __fastcall HookedAddParticle(void* sys, void*, float* pos, float* vel, floa
     }
 }
 // Called on every drawn frame after the entities were blended (alpha = share of the next tick shown).
-// - Scraping gives its sparks in lumps (seen in a trace: 8 in one tick, 16 in another, none for 2 ticks): the sparks of
-//   a tick get evenly spaced release times over g_sparkSpread ticks, which also fills the ticks without contact.
-//   Other particles get a random time within the next tick.
-// - timeSince moves a new particle along its way at once (CreateParticle 0x4A2580 runs the update 0x4A21D0 with it).
-//   AddSparks gives (1 - i/count) x 0.05 s, made for a burst of all sparks at once: on top of the delay it made the
-//   first sparks of each tick jump ahead. A spark gets only the time it waited past its release time.
+// - Scraping gives its sparks in lumps: those of a tick are spaced evenly over g_sparkSpread ticks. Other particles get
+//   a random time within the next tick.
+// - timeSince moves a new particle along its way at once. AddSparks fills it for a burst; on top of the delay it made
+//   sparks jump ahead, so a spark only gets the time waited past its release.
 void ReleaseParticles(float alpha, bool all = false) {
     if (!g_prtCount || !g_origAddParticle) return;
     const float a = alpha > 1.0f ? 1.0f : (alpha < 0.0f ? 0.0f : alpha);
-    const float now = float(g_prtTick) + a;
+    const double now = double(g_prtTick) + a;   // a float is only good to 1 ms after 2.5 hours
     const float tickSec = g_logicHz > 0 ? 1.0f / float(g_logicHz) : 0.0f;
     int newSparks = 0;
     for (int i = 0; i < g_prtCount; ++i) if (!g_prtQueue[i].assigned && g_prtQueue[i].spark) ++newSparks;
@@ -939,15 +932,14 @@ void ReleaseParticles(float alpha, bool all = false) {
     for (int i = 0; i < g_prtCount; ++i) {
         QueuedPrt& q = g_prtQueue[i];
         if (!all && q.due > now) { if (keep != i) g_prtQueue[keep] = q; ++keep; continue; }
-        // the effect systems are destroyed and made again when a save is loaded (Fx_c::Reset 0x49EAE0): a particle
-        // queued for a system that is gone is dropped (see ForgetAll)
+        // its system may be gone (destroyed and made again when a save is loaded): dropped
         if (!IsFxCSystem(q.sys)) continue;
         float pos[3] = { q.pos[0], q.pos[1], q.pos[2] };
         if (q.veh && VehicleAlive(q.veh)) {
             const float* m = reinterpret_cast<const float*>(*reinterpret_cast<uint8_t* const*>(q.veh + 0x14));
             for (int k = 0; k < 3; ++k) pos[k] = m[12 + k] + m[k] * q.rel[0] + m[4 + k] * q.rel[1] + m[8 + k] * q.rel[2];
         }
-        float late = (now - q.due) * tickSec;
+        float late = float(now - q.due) * tickSec;
         if (late < 0.0f) late = 0.0f;
         const float age = q.spark ? late : q.timeSince + late;
         g_origAddParticle(q.sys, pos, q.vel, age, q.hasMult ? &q.mult : nullptr, q.zRot, q.light, q.lightLimit, q.local);
@@ -976,15 +968,13 @@ bool HookAddParticle() {
 
 constexpr uintptr_t ADDR_LoadRequestedModels = 0x40E3A0, ADDR_GameState = 0xC8D4C0;   // gGameState: 9 = playing
 bool g_streamEveryFrame = true;
+bool g_effectTiming = true;   // ini EffectTiming, see "effects that move a fixed amount per drawn frame"
+void UpdateFadeStep();
 extern bool g_camOwed, g_camOwedPrev;
 
 // ---- lights and shadows added by the simulation -------------------------------------------------------------------
-// Idle empties the list of point lights on every drawn frame (CPointLights::NumLights = 0 at 0x53E977) and the shadow
-// renderer empties the list of shadows to draw (CShadows::ShadowsStoredToBeRendered) after drawing it. What the
-// simulation adds to them (CPointLights::AddLight 0x7000E0 from fires, explosions, gunshots and scripts;
-// CShadows::StoreShadowToBeRendered 0x707390 from scripts) was only there on the tick frame: one drawn frame out of
-// six at 180 fps. The entries added during a tick are kept and put back at the start of each frame drawn before the
-// next one (those added from PreRender are added again on every frame by the game itself).
+// The lists of point lights and of shadows to draw are emptied on every drawn frame, but the simulation (fires,
+// explosions, gunshots, scripts) only fills them on ticks. Its entries are kept and put back on the frames in between.
 constexpr uintptr_t ADDR_NumPointLights = 0xC3F0D0, ADDR_PointLights = 0xC3F0E0;       // uint32; 32 x 0x30
 constexpr uintptr_t ADDR_NumStoredShadows = 0xC403DC, ADDR_StoredShadows = 0xC40430;   // uint16; 48 x 0x34
 constexpr uint32_t MaxPointLights = 32, PointLightSize = 0x30, MaxStoredShadows = 48, StoredShadowSize = 0x34;
@@ -1031,9 +1021,11 @@ void ReplayTickLights() {
 void OnTickClimbCam();
 void __cdecl HookedGameProcess() {
     if (g_logicHz > 0 && g_renderOnly) {
-        // only in the running game (gGameState 9), never in the pause/main menu (FrontEndMenuManager.m_bMenuActive)
         Telemetry::Stamp(Telemetry::M_LogicStart);
-        if (g_streamEveryFrame && *reinterpret_cast<const int*>(ADDR_GameState) == 9 && !*reinterpret_cast<const uint8_t*>(ADDR_MenuActive))
+        // CStreaming::LoadRequestedModels on every frame, as in the original game (once per tick loads several times
+        // slower). Not in the menu, nor paused in any way (CTimer::m_UserPause / m_CodePause).
+        if (g_streamEveryFrame && *reinterpret_cast<const int*>(ADDR_GameState) == 9 && !*reinterpret_cast<const uint8_t*>(ADDR_MenuActive) &&
+            !*reinterpret_cast<const uint8_t*>(0xB7CB48) && !*reinterpret_cast<const uint8_t*>(0xB7CB49))
             reinterpret_cast<VoidFn>(ADDR_LoadRequestedModels)();
         ReplayTickLights();
         Telemetry::Stamp(Telemetry::M_LogicEnd);
@@ -1078,20 +1070,30 @@ void FlushGuard() {
 
 void PreRenderBody();
 extern bool g_skipSandSink;
+extern uint32_t g_dustCounter;
 void __cdecl HookedPreRender() {
     Telemetry::Stamp(Telemetry::M_PreStart);
     g_skipSandSink = g_logicHz > 0 && g_renderOnly;   // see "wheels sinking into sand"
+    g_dustCounter = g_logicHz > 0 && g_renderOnly ? 1 : *reinterpret_cast<const uint32_t*>(ADDR_FrameCtrW);   // see PatchDustEvent
+    UpdateFadeStep();
     PreRenderBody();
     g_skipSandSink = false;
+    // What is drawn from here on (sky, clouds, screen effects, HUD) moves by the time step: this frame's share of it.
+    if (g_logicHz > 0) {
+        float& step = *reinterpret_cast<float*>(ADDR_TimeStepF);
+        if (!g_waterSaved) {
+            g_savedStep = step;
+            g_savedCtr = *reinterpret_cast<uint32_t*>(ADDR_FrameCtrW);
+            g_waterSaved = true;
+        }
+        step = g_savedStep * g_drawShare;
+    }
     Telemetry::Stamp(Telemetry::M_PreEnd);
 }
-// Police helicopter searchlights: CHeli::PreRender (vtable 0x8716C4) adds its light to a list (count 0xC1C96C) that
-// is drawn every frame, but only CHeli::UpdateHelis, in the tick, empties it. Every drawn frame between two ticks
-// added one more copy at another place (until the list was full): flicker and jerks. Emptied before each PreRender,
-// the list holds exactly this frame's lights.
+// Police helicopter searchlights: CHeli::PreRender adds its light to a list that only CHeli::UpdateHelis, in the tick,
+// empties. Emptied before each PreRender, it holds exactly this frame's lights.
 constexpr uintptr_t ADDR_NumHeliSearchLights = 0xC1C96C;
-// The beam goes from the (blended) helicopter to the point it searches, CHeli +0x9F4 (x, y, z), which the tick moves:
-// the beam swept at 30 fps. Around PreRender that point is blended between its last two tick values.
+// The point the beam aims at (CHeli +0x9F4) is moved by the tick: blended around PreRender.
 constexpr uintptr_t VT_Heli = 0x871680;
 constexpr int OFF_HeliTarget = 0x9F4, MaxHeliSlots = 256;
 struct HeliTarget { const uint8_t* veh; float prev[3], curr[3], real[3]; bool set; };
@@ -1147,7 +1149,7 @@ void PreRenderBody() {
         g_origPreRender();
         g_inPreRender = false;
         RestoreHeliTargets();
-        g_guardPending = true;   // rendering must see PreRender's result; the state is put back at the end of the frame
+        g_guardPending = true;   // put back after the 3D scene is drawn (FlushGuard)
     } else {
         *ts = real;   // the tick frame advances the state by one full step
         BlendHeliTargets();
@@ -1160,16 +1162,11 @@ void PreRenderBody() {
 }
 
 // ---- wheels sinking into sand -------------------------------------------------------------------------------------
-// The PreRender of cars (0x6AAB50, also run by monster trucks, quads, planes and helis), bikes (0x6BD090) and BMX
-// (0x6C0810) starts with the vehicle's virtual +0xD0 (CAutomobile 0x6A47F0, CBike 0x6B6950): on sand it pushes the
-// suspension value of each wheel deeper by a fixed amount per call (CAutomobile +0x7D4, CBike +0x710), not scaled by
-// the time step. The tick frame's push is kept (the next tick's physics starts from it, as in the original game at
-// 30 fps); every render-only frame pushed once more from that state before the physics guard put it back, so on those
-// frames the wheels were drawn one push deeper than on the tick frame: wheels shaking at 30 Hz on sand, worse with
-// more frames per tick (the game's own 14 ms frame delay, which SilentPatch removes, kept it under ~71 fps). The
-// call is skipped on render-only frames: they show the tick's state.
+// The vehicles' PreRender starts with a virtual (+0xD0: CAutomobile 0x6A47F0, CBike 0x6B6950) that, on sand, pushes the
+// suspension of each wheel deeper by a fixed amount per call. The tick frame's push is kept, as in the original game; on
+// render-only frames the call is skipped, otherwise the wheels shook.
 constexpr uintptr_t SITE_SandSink[3] = {0x6AABB5, 0x6BD0DC, 0x6C085C};   // call dword ptr [edx/eax + 0xD0], 6 bytes
-bool g_skipSandSink = false;   // set around PreRender on render-only frames (HookedPreRender)
+bool g_skipSandSink = false;   // set around PreRender on render-only frames
 __declspec(naked) void SandSinkStub() {
     __asm {
         cmp byte ptr [g_skipSandSink], 0
@@ -1201,10 +1198,8 @@ bool PatchSandSink() {
 }
 
 // ---- static shadows (blood pools, permanent shadows...) --------------------------------------------------------
-// CShadows::UpdateStaticShadows (0x707F40) runs right before the shadows are drawn, every drawn frame, and frees each
-// static shadow that was not stored again since its previous call. The game re-stores them once per simulated tick
-// (UpdatePermanentShadows in CGame::Process, ped tasks), so on render-only frames they were deleted: blinking pools,
-// worse with more frames per tick. Only run it on tick frames.
+// CShadows::UpdateStaticShadows runs on every drawn frame and frees the shadows not stored again since its last call.
+// The game stores them once per tick, so it only runs on tick frames (otherwise they blinked).
 constexpr uintptr_t SITE_UpdStatic1 = 0x53DDD6, SITE_UpdStatic2 = 0x53E0BE, EXPECT_UpdStatic = 0x707F40;
 VoidFn g_origUpdStatic1 = nullptr, g_origUpdStatic2 = nullptr;
 bool g_staticFix = true;
@@ -1212,18 +1207,14 @@ void __cdecl HookedUpdStatic1() { if (g_logicHz > 0 && g_renderOnly && g_staticF
 void __cdecl HookedUpdStatic2() { if (g_logicHz > 0 && g_renderOnly && g_staticFix) return; g_origUpdStatic2(); }
 
 // ---- 3D markers (mission cylinders, arrows) -----------------------------------------------------------------
-// Scripts place their markers once per tick (C3dMarkers::PlaceMarker sets "used" + "render this frame"). The markers
-// renderer (0x725040, called at 0x726AE4 every drawn frame) clears both flags after drawing, and frees the markers not
-// placed since: on render-only frames every script marker was freed, then re-created (from size 0) on the next tick,
-// so they were invisible. The flags left by the tick are put back before each render-only frame.
+// Placed once per tick ("used" + "render this frame"). The renderer clears both flags after drawing and frees the
+// markers not placed since: the tick's flags are put back before each render-only frame.
 constexpr uintptr_t SITE_Markers = 0x726AE4, EXPECT_Markers = 0x725040;
 constexpr uintptr_t ADDR_MarkerFlags = 0xC7DD88 + 0x22;   // C3dMarkers::m_aMarkerArray[32], stride 0xA0
 VoidFn g_origMarkers = nullptr;
 uint8_t g_markerFlags[32][2];
-// A marker moves, turns and pulses in C3dMarkers::PlaceMarker (0x725120), i.e. when a script or the game places it, once
-// per tick: its matrix (C3dMarker +0, CMatrix: the cone bobbing in front of a door, the turning arrows) and its size
-// (+0x6C, the pulse of the rings). Around the render each marker placed on the last two ticks is put at the blend of
-// these two states, then put back. Markers: 32 at 0xC7DD58, stride 0xA0; in use +0x52, identifier +0x54.
+// Their matrix (+0) and size (+0x6C), set once per tick by C3dMarkers::PlaceMarker, are blended around the render.
+// In use +0x52, identifier +0x54.
 constexpr uintptr_t ADDR_Markers = 0xC7DD58;
 constexpr int NumMarkers = 32, MarkerStride = 0xA0;
 struct MarkerState { float m[16]; float size; uint32_t id; bool used; };
@@ -1281,10 +1272,7 @@ void __cdecl HookedMarkers() {
 }
 
 // ---- ropes (crane, magnet, helicopter winch) ---------------------------------------------------------------------
-// CRopes::Update (0x558D70, in the tick) moves the 32 points of each rope (8 at 0xB768B8, stride 0x328: points at +0,
-// in use +0x325); CRopes::Render (0x556AE0, called at 0x53DE30 and 0x53E17A) draws them on every frame where the last
-// tick left them, while what they hang from is shown blended. Around the render each point is put at the blend of its
-// last two tick places.
+// CRopes::Update, in the tick, moves the 32 points of each rope (points at +0, in use +0x325): blended around the render.
 constexpr uintptr_t SITE_Ropes1 = 0x53DE30, SITE_Ropes2 = 0x53E17A, EXPECT_Ropes = 0x556AE0, ADDR_Ropes = 0xB768B8;
 constexpr int NumRopes = 8, RopeStride = 0x328, RopePoints = 32;
 VoidFn g_origRopes1 = nullptr, g_origRopes2 = nullptr;
@@ -1323,10 +1311,8 @@ void __cdecl HookedRopes1() { RenderRopes(g_origRopes1); }
 void __cdecl HookedRopes2() { RenderRopes(g_origRopes2); }
 
 // ---- particles and broken-object pieces ---------------------------------------------------------------------
-// CGame::Process advances the effect system (Fx_c::Update, call at 0x53C1F0, dt in seconds) and the pieces of broken
-// objects (BreakManager_c::Update, call at 0x59E670 site 0x53C201, raw timestep) once per tick, so they moved at 30 fps.
-// Like the water: each call (tick frame in Process, render-only frames from ConstructList) advances them by the share
-// of the tick that elapsed since the previous call.
+// Fx_c::Update (dt in seconds) and BreakManager_c::Update (raw time step) run once per tick. Each call, plus one on every
+// render-only frame, now advances them by the share of the tick elapsed since the last one.
 constexpr uintptr_t SITE_FxUpdate = 0x53C1F0, EXPECT_FxUpdate = 0x49E640;
 constexpr uintptr_t SITE_BreakUpdate = 0x53C201, EXPECT_BreakUpdate = 0x59E670;
 using FxUpdateFn = void(__thiscall*)(void*, void*, float);
@@ -1336,9 +1322,7 @@ BreakUpdateFn g_origBreak = nullptr;
 bool g_splitFx = true;
 struct SplitState { void* self = nullptr; void* cam = nullptr; float step = 0; LONGLONG last = 0; bool have = false; };
 SplitState g_fx, g_break;
-// Measured between the times the frames are SHOWN (FrameQpc), not the times of the calls: on tick frames the effects are
-// updated early, in the middle of the simulation, and the time spent there varies (more with many particles), so the
-// real call times made the particles advance by uneven steps.
+// Measured between the times the frames are shown (FrameQpc), not the times of the calls, which vary on tick frames.
 float SplitFrac(SplitState& s) {
     LARGE_INTEGER now; now.QuadPart = FrameQpc();
     double f = s.last ? double(now.QuadPart - s.last) / double(g_tickPeriodQpc) : 1.0;
@@ -1361,8 +1345,8 @@ void SplitRenderOnly() {
         g_origFx(g_fx.self, g_fx.cam, g_fx.step * SplitFrac(g_fx));
     }
     if (g_break.have && g_origBreak) {
-        // BreakObject_c::Update also counts calls: the object's frame counter (+0xC) goes up and each piece's life
-        // (+0x70, pieces of 0x74 bytes at +8, count at +4) goes down by one per call. Extra calls must not age them.
+        // BreakObject_c::Update also counts calls: the object's frame counter (+0xC) and each piece's life (+0x70,
+        // pieces of 0x74 bytes at +8, count at +4). Extra calls must not age them.
         constexpr int MaxObjs = 64, MaxPieces = 128;
         static uint32_t ctr[MaxObjs], life[MaxObjs][MaxPieces];
         static uint8_t* pieces[MaxObjs];
@@ -1396,19 +1380,13 @@ void SplitRenderOnly() {
 }
 
 // ---- car shadows at medium+ visual FX (stencil shadow volumes) ----------------------------------------------------
-// With Visual FX quality >= medium and a stencil buffer, the cars' shadows are volumes built from the shadow mesh of
-// their collision model by CStencilShadows::Process (0x711D90, call at 0x53C1AB in CGame::Process, i.e. once per
-// tick) and drawn every frame by CStencilShadows::Render. The volumes stayed at the tick position of the cars: 30 Hz
-// shadows. Build them again on every drawn frame, after the cars were blended (the call in Process is kept).
+// CStencilShadows::Process builds the shadow volumes of the cars once per tick (CGame::Process). They are built again on
+// every drawn frame, after the cars were blended.
 constexpr uintptr_t ADDR_StencilShadowsProcess = 0x711D90;
-bool g_stencilFrame = true;   // rebuild the stencil volumes on every drawn frame (split from the blob-shadow patch)
-// Bikes and BMX (CVehicle::m_nVehicleType +0x590 == 9) build their shadow volume from CBike::m_mLeanMatrix (+0x5CC),
-// not from their matrix (0x70FB80). It is only recomputed by CBike::CalculateLeanMatrix (0x6B7150) when the flag at
-// +0x5C8 is 0, and the flag is cleared in the bike's PreRender (0x6BD3A1, 0x6C0B12), which runs after this rebuild: the
-// volume used the lean matrix of an earlier frame (put back at the end of the frame by the physics guard), so the
-// shadow jumped between two positions, further apart the faster the bike went (two faint shadows). Clear the flag
-// first: the lean matrix is computed from the blended matrix of this frame. Afterwards the old lean matrix and flag
-// are put back, so the rest of the game sees exactly what it saw before (PreRender recomputes it for drawing anyway).
+bool g_stencilFrame = true;
+// Bikes and BMX (+0x590 == 9) build theirs from CBike::m_mLeanMatrix (+0x5CC), only computed again when the flag at
+// +0x5C8 is 0; PreRender clears it, but later in the frame. It is cleared first here, so that the volume follows the
+// blended bike, then matrix and flag are put back.
 struct BikeLean { uint8_t* veh; uint8_t flag; float m[16]; };
 constexpr int MaxBikes = 64;
 BikeLean g_bikeLean[MaxBikes];
@@ -1427,7 +1405,7 @@ void ResetBikeLean() {
             if (*reinterpret_cast<const int*>(v + 0x590) != 9) continue;
             BikeLean& b = g_bikeLean[g_bikeLeanCount++];
             b.veh = v; b.flag = v[0x5C8];
-            std::memcpy(b.m, v + 0x5CC, sizeof(b.m));   // CMatrix right/forward/up/pos (the RwMatrix pointer after it is left alone)
+            std::memcpy(b.m, v + 0x5CC, sizeof(b.m));
             v[0x5C8] = 0;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -1451,18 +1429,15 @@ void UpdateStencilShadows() {
     RestoreBikeLean();
 }
 
-// CAudioEngine::Service (0x507750, thiscall on AudioEngine 0xB6BC90) updates every sound entity (each car, ped...) and
-// costs 1.3-2 ms with dense traffic. The original game ran it once per logic frame (30 per second); with 180 drawn
-// frames it ran 6 times as often for nothing. AudioAtLogicRate keeps it on tick frames only.
-// The RW call after it is hooked for the profiler only (Telemetry=1).
+// CAudioEngine::Service costs 1.3-2 ms with dense traffic: once per tick, as in the original game, not once per drawn
+// frame. The RW call after it is hooked for the profiler only (Telemetry=1).
 constexpr uintptr_t SITE_Audio = 0x53E98B, EXPECT_Audio = 0x507750, SITE_RwBegin = 0x53E997, EXPECT_RwBegin = 0x7354E0;
 using ThisFn = void(__fastcall*)(void*, void*);
 using RwBeginFn = int(__cdecl*)(void*);
 ThisFn g_origAudio = nullptr;
 RwBeginFn g_origRwBegin = nullptr;
-// It runs on the drawn frame right after each tick, not in the tick frame itself: the tick frame already carries the
-// whole simulation, so the two costs land on two frames (the timer does not move in between, so the sound sees the
-// same time step). Two ticks in a row (menus, hitches): the pending update runs at once.
+// It runs on the drawn frame after each tick, so its cost does not add to the simulation's. Two ticks in a row (menus,
+// hitches): the pending update runs at once.
 bool g_audioTickRate = true, g_audioPending = false;
 void __fastcall HookedAudio(void* self, void* edx) {
     if (!(g_audioTickRate && g_logicHz > 0)) g_origAudio(self, edx);
@@ -1478,10 +1453,8 @@ void __fastcall HookedAudio(void* self, void* edx) {
 int __cdecl HookedRwBegin(void* p) { const int r = g_origRwBegin(p); Telemetry::Stamp(Telemetry::M_RwBeginEnd); return r; }
 
 // ---- birds ----------------------------------------------------------------------------------------------------
-// CBirds::Update (in the tick) moves the 6 birds (array 0xC6A8B0, stride 0x44: position +0, heading +0x1C, in use
-// +0x37); CBirds::Render (0x712810, called at 0x53DE1C and 0x53E170) draws them where the last tick left them and
-// flaps their wings from the game clock. Around the render they are put at the blend of their last two tick states
-// and the clock is moved ahead like for the waves.
+// CBirds::Update, in the tick, moves the 6 birds (position +0, heading +0x1C, in use +0x37); their wings flap with the
+// game clock. Around the render they are blended and the clock is moved ahead.
 constexpr uintptr_t SITE_Birds1 = 0x53DE1C, SITE_Birds2 = 0x53E170, EXPECT_Birds = 0x712810, ADDR_Birds = 0xC6A8B0;
 constexpr int NumBirds = 6, BirdStride = 0x44;
 VoidFn g_origBirds1 = nullptr, g_origBirds2 = nullptr;
@@ -1531,9 +1504,8 @@ void __cdecl HookedBirds1() { RenderBirds(g_origBirds1); }
 void __cdecl HookedBirds2() { RenderBirds(g_origBirds2); }
 
 // ---- broken glass ---------------------------------------------------------------------------------------------
-// The falling pieces of broken windscreens and windows (CFallingGlassPane, 45 at 0xC71BF8, stride 0x70: CMatrix at
-// +0, in use +0x6D) are moved and spun by CGlass::Update in the tick and drawn by CGlass::Render (0x71CE20, called
-// at 0x53DE21 and 0x53E17F) on every frame. Around the render each piece is put at the blend of its last two ticks.
+// The falling pieces (CFallingGlassPane: matrix +0, in use +0x6D) are moved by CGlass::Update in the tick: blended around
+// the render.
 constexpr uintptr_t SITE_Glass1 = 0x53DE21, SITE_Glass2 = 0x53E17F, EXPECT_Glass = 0x71CE20, ADDR_Panes = 0xC71BF8;
 constexpr int NumPanes = 45, PaneStride = 0x70;
 VoidFn g_origGlass1 = nullptr, g_origGlass2 = nullptr;
@@ -1579,26 +1551,21 @@ void __cdecl HookedGlass1() { RenderGlass(g_origGlass1); }
 void __cdecl HookedGlass2() { RenderGlass(g_origGlass2); }
 
 // ---- water cannons (fire truck, SWAT tank) ----------------------------------------------------------------------
-// CWaterCannon (3 at 0xC80740, stride 0x3CC, in use if +0 != 0): 32 points of the jet at +0x0C, their speeds at
-// +0x18C, point alive at +0x30C, newest point at +4. On each tick the oldest point is freed, every point does
-// speed.z -= g * step then point += speed * step, and a new point is added at the nozzle. CWaterCannons::Render
-// (0x729B30, called at 0x53DE26 and 0x53E1A5) draws the jet on every frame as three ribbons through the points: one
-// turned to the camera, two in random directions, wider and more faded toward the end. Around it:
-//   - each point is put at the blend, point - speed * step * (1 - alpha); the newest one follows the nozzle and the
-//     oldest one slides onto the next point, so the jet neither stretches nor snaps back at each tick;
-//   - the camera matrix is blended (the first ribbon is turned to it);
-//   - the width and fade of a segment use its place along the jet plus alpha instead of a whole number (cave);
-//   - the two random directions are picked once per tick instead of on every frame (rand hook);
-//   - segments up to 10 m are drawn instead of 5 m: on a moving truck they are near that length and the blend made
-//     them appear and disappear from frame to frame.
+// CWaterCannon: newest point +4, 32 points of the jet +0x0C, their speeds +0x18C, point alive +0x30C. Each tick frees the
+// oldest point, moves the others and adds one at the nozzle; CWaterCannons::Render draws three ribbons through them.
+// Around it:
+//   - each point is put at the blend; the newest one follows the nozzle, the oldest slides onto the next one;
+//   - the camera matrix is blended (the first ribbon faces it);
+//   - the width and fade of a segment use its place along the jet plus alpha (cave);
+//   - the random directions of the two other ribbons are picked once per tick (rand hook);
+//   - segments up to 10 m are drawn instead of 5 m, a length they reach on a moving truck.
 constexpr uintptr_t SITE_Cannons1 = 0x53DE26, SITE_Cannons2 = 0x53E1A5, EXPECT_Cannons = 0x729B30, ADDR_Cannons = 0xC80740;
 constexpr int NumCannons = 3, CannonStride = 0x3CC, CannonPoints = 32;
 VoidFn g_origCannons1 = nullptr, g_origCannons2 = nullptr;
 bool BeginCamMatrixBlend();
 void EndCamMatrixBlend();
 
-// Segment j (from the nozzle, [esp+0x2C]) gets the width j*j/32 + 3 and the alpha 64 * (1 - j/32). The cave at
-// 0x7290C2 uses j + alpha: just before a tick that is j + 1, just after it the same segment is j + 1 + 0.
+// Segment j ([esp+0x2C]) gets the width j*j/32 + 3 and the alpha 64 * (1 - j/32): the cave uses j + alpha.
 constexpr uintptr_t SITE_CannonFade = 0x7290C2, SITE_CannonMaxSeg = 0x728F04;
 float g_cannonSegOff = 0.0f;
 float g_cannonMaxSeg2 = 100.0f;   // squared length; the game uses 25 (0x858FE8)
@@ -1642,8 +1609,7 @@ bool PatchCannonRender() {
     return true;
 }
 
-// The two random directions: six rand() calls of the first drawn segment. CWaterCannon* is at [esp+0x30] of the
-// caller (stored at 0x728DB5).
+// The two random directions: six rand() calls. CWaterCannon* is at [esp+0x30] of the caller.
 constexpr uintptr_t SITE_CannonRand[6] = {0x728FD2, 0x728FE9, 0x729000, 0x72904A, 0x729061, 0x729078};
 constexpr uintptr_t EXPECT_Rand = 0x821B1E;
 using RandFn = int(__cdecl*)();
@@ -1729,21 +1695,281 @@ void RenderCannons(VoidFn orig) {
         if (*reinterpret_cast<const int*>(w)) std::memcpy(w + 0x0C, saved[c], sizeof saved[c]);
     }
 }
-void __cdecl HookedCannons1() { RenderCannons(g_origCannons1); }
-void __cdecl HookedCannons2() { RenderCannons(g_origCannons2); }
+void DrawCannons(VoidFn orig) {
+    g_dropFx = g_effectTiming && g_logicHz > 0 && g_renderOnly;
+    RenderCannons(orig);
+    g_dropFx = false;
+}
+void __cdecl HookedCannons1() { DrawCannons(g_origCannons1); }
+void __cdecl HookedCannons2() { DrawCannons(g_origCannons2); }
+
+// ---- effects that move a fixed amount per drawn frame ------------------------------------------------------------------
+// Rain streaks (CWeather::RenderRainStreaks) and heat haze (CPostEffects::HeatHazeFX) move their drops and patches inside
+// their draw function. They advance on the tick frames only; the frames in between draw the same picture again from the
+// current camera (same state before the call, same random numbers), then the state after the tick is put back.
+struct ReplayBlock { uint8_t* p; size_t n; };
+uint32_t* RandState() { return reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*(__cdecl*)()>(0x827B3D)() + 0x14); }   // the seed of rand()
+template <size_t Bytes> struct Replay {
+    uint8_t before[Bytes], after[Bytes];
+    uint32_t seed = 0;
+    unsigned tick = 0;
+    bool have = false;
+    static void Copy(uint8_t* buf, const ReplayBlock* b, int count, bool save) {
+        for (int i = 0; i < count; buf += b[i].n, ++i) { if (save) std::memcpy(buf, b[i].p, b[i].n); else std::memcpy(b[i].p, buf, b[i].n); }
+    }
+    template <class F> void Run(const ReplayBlock* b, int count, F draw) {
+        uint32_t* rnd = RandState();
+        if (!g_renderOnly) {
+            Copy(before, b, count, true);
+            seed = *rnd; tick = g_ticks; have = true;
+            draw();
+            return;
+        }
+        const uint32_t seedNow = *rnd;
+        Copy(after, b, count, true);
+        if (have && tick == g_ticks) { Copy(before, b, count, false); *rnd = seed; }
+        draw();
+        Copy(after, b, count, false);
+        *rnd = seedNow;
+    }
+};
+constexpr uintptr_t SITE_Rain = 0x53E126, EXPECT_Rain = 0x72AF70, SITE_HeatHaze = 0x705116, EXPECT_HeatHaze = 0x701780;
+constexpr uintptr_t ADDR_RainArrays = 0xC81414;   // uint8* fade[32], then int32* z, y, x [32]; allocated on first use
+constexpr uintptr_t ADDR_RainCount = 0xC812B0, ADDR_HazePatches = 0xC3F868;   // int; int32 speed, y, x [180]
+VoidFn g_origRain = nullptr;
+void (__cdecl* g_origHeatHaze)(float, uint32_t) = nullptr;
+void __cdecl HookedRain() {
+    uint8_t* const* a = reinterpret_cast<uint8_t* const*>(ADDR_RainArrays);
+    if (g_logicHz <= 0 || !a[0] || !a[1] || !a[2] || !a[3]) { g_origRain(); return; }
+    static Replay<4 + 32 + 3 * 128> replay;
+    const ReplayBlock b[5] = { {reinterpret_cast<uint8_t*>(ADDR_RainCount), 4}, {a[0], 32}, {a[1], 128}, {a[2], 128}, {a[3], 128} };
+    replay.Run(b, 5, [] { g_origRain(); });
+}
+void __cdecl HookedHeatHaze(float intensity, uint32_t alphaMask) {
+    if (g_logicHz <= 0 || g_tickStep <= 0.0f) { g_origHeatHaze(intensity, alphaMask); return; }
+    static Replay<3 * 0x2D0> replay;
+    const ReplayBlock b[1] = { {reinterpret_cast<uint8_t*>(ADDR_HazePatches), 3 * 0x2D0} };
+    float& step = *reinterpret_cast<float*>(ADDR_TimeStepF);
+    const float saved = step;
+    step = g_tickStep;
+    replay.Run(b, 1, [&] { g_origHeatHaze(intensity, alphaMask); });
+    step = saved;
+}
+
+// Lock-on triangles (CWeaponEffects::Render). Their place, stored per player by the tick (gCrossHair: active +0,
+// position +8), is blended while they are drawn. They turn by a fixed angle per drawn frame (0.05 rad; 0.75 rad and 10%
+// smaller each once the lock ends): the function reads these amounts from here, cut to the frame's share of a tick.
+constexpr uintptr_t SITE_LockOn1 = 0x53DE66, SITE_LockOn2 = 0x53E1E0, EXPECT_LockOn = 0x742CF0, ADDR_CrossHairs = 0xC8A838;
+VoidFn g_origLockOn1 = nullptr, g_origLockOn2 = nullptr;
+float g_lockTurn = 0.05f, g_lockEndTurn = 0.75f, g_lockEndSize = 0.9f;
+bool PatchLockOnTurn() {
+    struct { uintptr_t site; uint8_t expect[6]; float* value; } const at[3] = {
+        {0x74353B, {0xD8, 0x05, 0x28, 0x8C, 0x85, 0x00}, &g_lockTurn},      // fadd dword ptr [0x858C28] = 0.05
+        {0x743517, {0xD8, 0x05, 0x34, 0x8F, 0x85, 0x00}, &g_lockEndTurn},   // fadd dword ptr [0x858F34] = 0.75
+        {0x74352D, {0xD8, 0x0D, 0x20, 0x8C, 0x85, 0x00}, &g_lockEndSize},   // fmul dword ptr [0x858C20] = 0.9
+    };
+    for (const auto& a : at)
+        if (std::memcmp(reinterpret_cast<const void*>(a.site), a.expect, 6) != 0) {
+            Log("lock-on turn speed patch: unexpected code at %08X, skipped", unsigned(a.site));
+            return false;
+        }
+    for (const auto& a : at) {
+        auto* p = reinterpret_cast<uint8_t*>(a.site);
+        DWORD old;
+        if (!VirtualProtect(p, 6, PAGE_EXECUTE_READWRITE, &old)) return false;
+        *reinterpret_cast<float**>(p + 2) = a.value;
+        VirtualProtect(p, 6, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p, 6);
+    }
+    return true;
+}
+void DrawLockOn(VoidFn orig) {
+    static SplitState split;
+    const float share = g_logicHz > 0 ? SplitFrac(split) : 1.0f;
+    g_lockTurn = 0.05f * share;
+    g_lockEndTurn = 0.75f * share;
+    g_lockEndSize = std::pow(0.9f, share);
+    if (!g_interpolate || g_logicHz <= 0) { orig(); return; }
+    static struct { bool on; float prev[3], curr[3], real[3]; } mark[2];
+    static unsigned tick = ~0u;
+    const bool newTick = tick != g_ticks;
+    tick = g_ticks;
+    const float t = TickAlpha();
+    for (int i = 0; i < 2; ++i) {
+        const uint8_t* c = reinterpret_cast<const uint8_t*>(ADDR_CrossHairs + 0x2C * i);
+        float* pos = reinterpret_cast<float*>(ADDR_CrossHairs + 0x2C * i + 8);
+        auto& m = mark[i];
+        std::memcpy(m.real, pos, 12);
+        if (!c[0]) { m.on = false; continue; }
+        if (newTick || !m.on) {
+            const float d[3] = {pos[0] - m.curr[0], pos[1] - m.curr[1], pos[2] - m.curr[2]};
+            const bool fresh = !m.on || d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 4.0f;   // a new target
+            std::memcpy(m.prev, fresh ? pos : m.curr, 12);
+            std::memcpy(m.curr, pos, 12);
+            m.on = true;
+        }
+        for (int k = 0; k < 3; ++k) pos[k] = m.prev[k] + (m.curr[k] - m.prev[k]) * t;
+    }
+    { ClockShift shift; orig(); }
+    for (int i = 0; i < 2; ++i) std::memcpy(reinterpret_cast<void*>(ADDR_CrossHairs + 0x2C * i + 8), mark[i].real, 12);
+}
+void __cdecl HookedLockOn1() { DrawLockOn(g_origLockOn1); }
+void __cdecl HookedLockOn2() { DrawLockOn(g_origLockOn2); }
+
+// Models that just loaded fade in: CEntity::PreRender adds 16 to the opacity of the model (CBaseModelInfo +0xC) per drawn
+// frame, half a second in all at 30 fps. The 16 are spread over the frames of a tick.
+constexpr uintptr_t SITE_ModelFade = 0x536012;
+float g_fadeRest = 0.0f;
+uint32_t g_fadeStep = 16;
+void UpdateFadeStep() {
+    const float f = 16.0f * g_drawShare + g_fadeRest;
+    g_fadeStep = uint32_t(f);
+    g_fadeRest = f - float(g_fadeStep);
+}
+__declspec(naked) void ModelFadeStub() {   // edi = the model info; only eax is free
+    __asm {
+        movzx eax, byte ptr [edi + 0Ch]
+        add eax, g_fadeStep
+        cmp eax, 0FFh
+        jbe store
+        mov eax, 0FFh
+    store:
+        mov byte ptr [edi + 0Ch], al
+        ret
+    }
+}
+bool PatchModelFade() {
+    static const uint8_t expect[18] = {0x8A, 0x47, 0x0C, 0x3C, 0xEF, 0x73, 0x07, 0x04, 0x10, 0x88, 0x47, 0x0C, 0xEB, 0x04, 0xC6, 0x47, 0x0C, 0xFF};
+    auto* p = reinterpret_cast<uint8_t*>(SITE_ModelFade);
+    if (std::memcmp(p, expect, sizeof expect) != 0) { Log("model fade patch: unexpected code at %08X, skipped", unsigned(SITE_ModelFade)); return false; }
+    DWORD old;
+    if (!VirtualProtect(p, sizeof expect, PAGE_EXECUTE_READWRITE, &old)) return false;
+    p[0] = 0xE8;   // call ModelFadeStub; jmp over the rest
+    *reinterpret_cast<int32_t*>(p + 1) = int32_t(reinterpret_cast<uintptr_t>(&ModelFadeStub) - (SITE_ModelFade + 5));
+    p[5] = 0xEB; p[6] = sizeof expect - 7;
+    VirtualProtect(p, sizeof expect, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, sizeof expect);
+    return true;
+}
+// A helicopter low over the ground scares the people around: CVehicle::DoHeliDustEffect (from PreRender) posts that event
+// when the frame counter is a multiple of 20, so every drawn frame of such a tick posted a copy, in a list of 16 shared
+// with the gunshots. It reads this counter instead, never a multiple of 20 between two ticks.
+constexpr uintptr_t SITE_DustEvent = 0x6B082E;   // mov eax, [0xB7CB4C]
+uint32_t g_dustCounter = 1;
+bool PatchDustEvent() {
+    static const uint8_t expect[5] = {0xA1, 0x4C, 0xCB, 0xB7, 0x00};
+    auto* p = reinterpret_cast<uint8_t*>(SITE_DustEvent);
+    if (std::memcmp(p, expect, sizeof expect) != 0) { Log("helicopter alert patch: unexpected code at %08X, skipped", unsigned(SITE_DustEvent)); return false; }
+    DWORD old;
+    if (!VirtualProtect(p, sizeof expect, PAGE_EXECUTE_READWRITE, &old)) return false;
+    *reinterpret_cast<uint32_t*>(p + 1) = uint32_t(reinterpret_cast<uintptr_t>(&g_dustCounter));
+    VirtualProtect(p, sizeof expect, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, sizeof expect);
+    return true;
+}
+// SteadyStreetLamps=1: the lamps with flash mode 1 ("random flashing", 351 of them in Las Venturas) stay lit.
+// CEntity::ProcessLightsForEntity jumps by mode through this table: mode 1 goes where mode 0 (always lit) goes.
+constexpr uintptr_t ADDR_LampModes = 0x6FD4AC;
+void PatchSteadyLamps() {
+    auto* table = reinterpret_cast<uint32_t*>(ADDR_LampModes);
+    DWORD old;
+    if (table[0] != 0x6FCBDC || table[1] != 0x6FCB3F || !VirtualProtect(table, 8, PAGE_EXECUTE_READWRITE, &old)) {
+        Log("street lamps: unexpected code at %08X, skipped", unsigned(ADDR_LampModes));
+        return;
+    }
+    table[1] = table[0];
+    VirtualProtect(table, 8, old, &old);
+    Log("street lamps do not flicker (SteadyStreetLamps=1)");
+}
+// Lens flares (CCoronas::Render) take a random brightness per light on every drawn frame: each light (EDI, 64 of 0x3C
+// bytes) keeps the one of its tick.
+constexpr uintptr_t SITE_FlareRand = 0x6FB319;
+void* g_origFlareRand = nullptr;
+int __cdecl FlareRand(uintptr_t light) {
+    static struct { uintptr_t light; unsigned tick; int value; } kept[64];
+    auto& k = kept[(light / 0x3C) & 63];
+    if (k.light != light || k.tick != g_ticks) { k.value = reinterpret_cast<int(__cdecl*)()>(g_origFlareRand)(); k.light = light; k.tick = g_ticks; }
+    return k.value;
+}
+__declspec(naked) void HookedFlareRand() {
+    __asm {
+        push edi
+        call FlareRand
+        add esp, 4
+        ret
+    }
+}
+// ---- wingtip trails of planes (and the other motion streaks) ----------------------------------------------------
+// CMotionBlurStreaks: id +0, three points of the left edge +8 and of the right edge +0x2C (now, one and two ticks ago).
+// The first point follows the shown wing on every drawn frame, the two others only shift on ticks: while the ribbon is
+// drawn they are moved along the path, to stay one and two ticks behind the wing.
+constexpr uintptr_t SITE_StreakRender = 0x726AD0, EXPECT_StreakRender = 0x7240E0, ADDR_Streaks = 0xC7CA08;
+constexpr int NumStreaks = 4, StreakStride = 0x54;
+struct StreakPast { uint32_t id = 0; unsigned tick = 0; bool full = false, haveOld = false; float one[2][3] = {}, two[2][3] = {}, old[2][3] = {}; };
+StreakPast g_streaks[NumStreaks];
+VoidFn g_origStreakRender = nullptr;
+void __cdecl HookedStreakRender() {
+    float saved[NumStreaks][2][2][3];
+    bool moved[NumStreaks] = {};
+    const float a = TickAlpha();
+    for (int i = 0; i < NumStreaks; ++i) {
+        uint8_t* s = reinterpret_cast<uint8_t*>(ADDR_Streaks + i * StreakStride);
+        StreakPast& h = g_streaks[i];
+        const uint32_t id = *reinterpret_cast<const uint32_t*>(s);
+        if (!id) { h = StreakPast{}; continue; }
+        if (h.id != id) { h = StreakPast{}; h.id = id; h.tick = g_ticks; }
+        float* one[2] = {reinterpret_cast<float*>(s + 0x14), reinterpret_cast<float*>(s + 0x38)};
+        float* two[2] = {reinterpret_cast<float*>(s + 0x20), reinterpret_cast<float*>(s + 0x44)};
+        const bool full = s[0x51] && s[0x52];
+        if (h.tick != g_ticks) {   // shifted since: what was two ticks ago is three ticks ago now
+            h.haveOld = h.full && full && std::memcmp(two[0], h.one[0], 12) == 0 && std::memcmp(two[1], h.one[1], 12) == 0;
+            std::memcpy(h.old, h.two, sizeof h.old);
+            h.tick = g_ticks;
+        }
+        h.full = full;
+        for (int e = 0; e < 2; ++e) { std::memcpy(h.one[e], one[e], 12); std::memcpy(h.two[e], two[e], 12); }
+        if (!h.haveOld || !g_interpolate) continue;
+        const float jump[3] = {h.two[0][0] - h.old[0][0], h.two[0][1] - h.old[0][1], h.two[0][2] - h.old[0][2]};
+        if (jump[0] * jump[0] + jump[1] * jump[1] + jump[2] * jump[2] > 400.0f) continue;   // 20 m in a tick: teleported
+        moved[i] = true;
+        for (int e = 0; e < 2; ++e) {
+            std::memcpy(saved[i][0][e], one[e], 12); std::memcpy(saved[i][1][e], two[e], 12);
+            for (int k = 0; k < 3; ++k) {
+                one[e][k] = h.two[e][k] + (h.one[e][k] - h.two[e][k]) * a;
+                two[e][k] = h.old[e][k] + (h.two[e][k] - h.old[e][k]) * a;
+            }
+        }
+    }
+    g_origStreakRender();
+    for (int i = 0; i < NumStreaks; ++i) if (moved[i]) {
+        uint8_t* s = reinterpret_cast<uint8_t*>(ADDR_Streaks + i * StreakStride);
+        for (int e = 0; e < 2; ++e) {
+            std::memcpy(s + 0x14 + 0x24 * e, saved[i][0][e], 12);
+            std::memcpy(s + 0x20 + 0x24 * e, saved[i][1][e], 12);
+        }
+    }
+}
+void InstallEffectTiming() {
+    if (!g_effectTiming || g_logicHz <= 0) return;
+    const bool streak = HookCall(SITE_StreakRender, reinterpret_cast<void*>(&HookedStreakRender), reinterpret_cast<void**>(&g_origStreakRender), EXPECT_StreakRender);
+    const bool rain = HookCall(SITE_Rain, reinterpret_cast<void*>(&HookedRain), reinterpret_cast<void**>(&g_origRain), EXPECT_Rain);
+    const bool haze = HookCall(SITE_HeatHaze, reinterpret_cast<void*>(&HookedHeatHaze), reinterpret_cast<void**>(&g_origHeatHaze), EXPECT_HeatHaze);
+    const bool lock1 = HookCall(SITE_LockOn1, reinterpret_cast<void*>(&HookedLockOn1), reinterpret_cast<void**>(&g_origLockOn1), EXPECT_LockOn);
+    const bool lock2 = HookCall(SITE_LockOn2, reinterpret_cast<void*>(&HookedLockOn2), reinterpret_cast<void**>(&g_origLockOn2), EXPECT_LockOn);
+    const bool flare = HookCall(SITE_FlareRand, reinterpret_cast<void*>(&HookedFlareRand), &g_origFlareRand, EXPECT_Rand);
+    Log("effects at the game's speed: rain=%d heat haze=%d lock-on=%d (turn speed=%d) model fade-in=%d lens flares=%d plane trails=%d helicopter alert=%d", int(rain), int(haze), int(lock1 && lock2), int(lock1 && lock2 && PatchLockOnTurn()),
+        int(PatchModelFade()), int(flare), int(streak), int(PatchDustEvent()));
+}
 
 // ---- moving fog -------------------------------------------------------------------------------------------------
-// CClouds::MovingFogRender (0x716C90, called on every drawn frame at 0x53E1AF) moves each fog patch by the fog wind
-// vector (0xC6E388, a constant set once in CClouds::Init) times its own speed, once per call and not per unit of
-// time: drawn at 300 fps the fog flew 10 times too fast. Around the call the wind is scaled by the share of a tick
-// this frame stands for (ms_fTimeStep is already that share on drawn frames, see the water gate).
+// CClouds::MovingFogRender moves each fog patch by the fog wind (0xC6E388) once per call: the wind is scaled by the
+// frame's share of a tick around it.
 constexpr uintptr_t SITE_MovingFog = 0x53E1AF, EXPECT_MovingFog = 0x716C90, ADDR_FogWind = 0xC6E388;
 VoidFn g_origMovingFog = nullptr;
 void __cdecl HookedMovingFog() {
     if (!g_smoothFog || g_logicHz <= 0 || g_tickStep <= 0.0f) { g_origMovingFog(); return; }
     float* wind = reinterpret_cast<float*>(ADDR_FogWind);
-    float share = *reinterpret_cast<const float*>(ADDR_TimeStepF) / g_tickStep;
-    if (!(share >= 0.0f)) share = 0.0f; else if (share > 1.0f) share = 1.0f;
+    const float share = g_drawShare;
     const float saved[3] = {wind[0], wind[1], wind[2]};
     for (int i = 0; i < 3; ++i) wind[i] = saved[i] * share;
     g_origMovingFog();
@@ -1751,10 +1977,8 @@ void __cdecl HookedMovingFog() {
 }
 
 // ---- mirrors and reflective floors (interiors) ----------------------------------------------------------------
-// CMirrors::BeforeConstructRenderList (0x726DF0, called from ConstructRenderList at 0x555854) builds the reflected
-// camera from TheCamera.m_mCameraMatrix (0xB6F99C), which the game only updates on simulation ticks: the reflection
-// moved at 30 fps while the scene follows the blended camera. Around that call the matrix is blended between its
-// last two tick values, then put back.
+// CMirrors::BeforeConstructRenderList builds the reflected camera from TheCamera.m_mCameraMatrix, only updated on ticks:
+// the matrix is blended around that call.
 constexpr uintptr_t SITE_Mirrors = 0x555854, EXPECT_Mirrors = 0x726DF0, ADDR_CamMatrix = 0xB6F99C;
 VoidFn g_origMirrors = nullptr;
 float g_camMatPrev[16], g_camMatCurr[16];
@@ -1764,7 +1988,7 @@ void MirrorNorm(float* v) {
     const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     if (l > 1e-6f) { v[0] /= l; v[1] /= l; v[2] /= l; }
 }
-// Puts the blended camera matrix in place (returns false if nothing to do); EndCamMatrixBlend puts the real one back.
+// Returns false if there is nothing to do; EndCamMatrixBlend puts the real matrix back.
 float g_camMatSaved[16];
 extern bool g_camLive;
 bool BeginCamMatrixBlend() {
@@ -1795,11 +2019,8 @@ void __cdecl HookedMirrors() {
     if (on) EndCamMatrixBlend();
 }
 
-// TheCamera's own placement (CPlaceable matrix, CMatrix* at 0xB6F03C): position and axes of the camera as the game
-// code sees them (TheCamera.GetPosition / GetForward). Set on each tick only, while the scene is drawn with the
-// blended RW camera. The sky reads it: its gradient was placed from the camera of the last tick, and the horizon
-// jumped 30 times a second when the camera moved fast (falling under the map). Blended for the whole drawn frame,
-// put back before the next tick.
+// TheCamera's own placement (CMatrix* at 0xB6F03C), which the sky is placed from: only set on ticks, blended for the whole
+// drawn frame and put back before the next tick.
 float g_tcPrev[16], g_tcCurr[16], g_tcSaved[16];
 float* g_tcPtr = nullptr;
 unsigned g_tcTick = ~0u;
@@ -1831,9 +2052,7 @@ void ApplyTheCamera(float t) {
 }
 
 // ---- field of view ----------------------------------------------------------------------------------------------
-// CDraw::ms_fFOV (0x8D5038) is set by the camera on each tick (zoom of the idle camera, aiming, vehicle camera...)
-// and given to the render camera on every drawn frame (0x53EB20): blended between its last two tick values like the
-// camera itself, put back before the next tick.
+// CDraw::ms_fFOV is set by the camera on each tick and read on every drawn frame (0x53EB20): blended like the camera.
 constexpr uintptr_t ADDR_Fov = 0x8D5038;
 float g_fovPrev = 0, g_fovCurr = 0;
 unsigned g_fovTick = ~0u;
@@ -1856,20 +2075,13 @@ void RestoreFov() {
 }
 
 // ---- camera on every drawn frame ---------------------------------------------------------------------------------
-// The camera was simulated with the rest of the game (CCamera::Process 0x52B730, called at 0x53C104 in CGame::Process)
-// and shown blended between its last two ticks: what the mouse or the stick did was seen one tick late (33 ms at 30 Hz)
-// on top of the wait for the next tick. Here the tick skips its camera update and every drawn frame runs it instead,
-// after the entities were blended (the camera follows the player as shown), with the share of the tick's time step
-// that elapsed and the mouse moves made since the previous frame: the view answers on the next drawn frame, as in the
-// original game running at that frame rate. The camera blends (RW camera, TheCamera, FOV, mirrors) are then off.
-// Not during cutscenes (their camera follows the cutscene clock, which only moves on ticks: the blend stays), replays
-// or menus.
+// A blended camera answers one tick late (33 ms). Here the tick skips its camera update (CCamera::Process, called at
+// 0x53C104) and every drawn frame runs it, after the entities were blended, with its share of the time step and the mouse
+// moves since the previous frame. The camera blends (RW camera, TheCamera, FOV, mirrors) are then off. Not during
+// cutscenes (their clock only moves on ticks), replays or menus.
 //
-// The mouse: CPad::UpdateMouse (0x53F3C0, called at 0x541DD7 in CPad::UpdatePads once per tick) reads the moves since
-// its previous call into NewMouseControllerState (0xB73418: buttons, wheel up/down flags, then z, x, y floats; the
-// previous state goes to 0xB7342C). It is also run on the frames between two ticks, for the camera; what those reads
-// took is given back to the tick's own read (moves and wheel summed, previous state = the previous tick's), so the
-// simulation still sees everything since its last tick (weapon wheel, mouse steering).
+// CPad::UpdateMouse (called at 0x541DD7, once per tick) reads the moves since its last call. The extra reads for the
+// camera are given back to the tick's own read, so the simulation still sees everything (weapon wheel, mouse steering).
 constexpr uintptr_t SITE_CameraProcess = 0x53C104, EXPECT_CameraProcess = 0x52B730, ADDR_TheCamera = 0xB6F028;
 constexpr uintptr_t SITE_UpdateMouse = 0x541DD7, EXPECT_UpdateMouse = 0x53F3C0;
 constexpr uintptr_t ADDR_NewMouse = 0xB73418, ADDR_OldMouse = 0xB7342C, ADDR_Pad0 = 0xB73458;
@@ -1885,11 +2097,9 @@ float g_mouseAcc[3] = {};     // z, x, y taken by the reads between two ticks
 bool g_mouseAccUp = false, g_mouseAccDown = false, g_mouseSub = false;
 bool g_mouseHasAcc = false;   // this tick's mouse read also holds what the drawn frames already gave the camera
 SplitState g_camSplit;
-// Only the views the player steers: on foot, behind a vehicle, aiming. Every other camera (scripted and fixed mission
-// cameras, the cinematic vehicle camera, wasted / busted, first person...) keeps the tick camera and its blend, as
-// before: some of them move by a fixed amount per call (they shook six times too fast when run on every frame), or
-// follow something that is not blended yet when the camera runs. Mode of the active camera: TheCamera.Cams[ActiveCam]
-// (ActiveCam: byte at +0x59; Cams at +0x174, 0x238 bytes each; Mode: uint16 at +0xC).
+// Only the views the player steers. The others (scripted, cinematic, wasted / busted, first person...) keep the tick
+// camera and its blend: some move by a fixed amount per call, or follow something not blended yet.
+// Mode of the active camera: TheCamera.Cams[ActiveCam] (ActiveCam +0x59; Cams +0x174, 0x238 bytes each; Mode +0xC).
 bool CamModeSteered() {
     const uint8_t active = *reinterpret_cast<const uint8_t*>(ADDR_TheCamera + 0x59);
     if (active > 2) return false;
@@ -1900,9 +2110,8 @@ bool CamModeSteered() {
     default: return false;
     }
 }
-// The idle camera (the view that wanders to passers-by when nothing is pressed for a while) hides the HUD by stamping
-// the frame counter into 0xB6EC40 each time it runs (0x522D25): stamped on the last tick or since, it is on. It shakes
-// by a fixed amount per call: it stays on the tick camera too.
+// The idle camera stamps the frame counter into 0xB6EC40 each time it runs. It shakes by a fixed amount per call: it
+// stays on the tick camera too.
 bool IdleCamOn() {
     const uint32_t stamp = *reinterpret_cast<const uint32_t*>(0xB6EC40), ctr = *reinterpret_cast<const uint32_t*>(ADDR_FrameCtrW);
     return stamp == ctr || stamp + 1 == ctr;
@@ -1912,23 +2121,78 @@ bool CamFrameWanted() {
            !*reinterpret_cast<const uint8_t*>(ADDR_MenuActive) && !*reinterpret_cast<const uint8_t*>(0xB5F851) &&   // CCutsceneMgr::ms_running
            CamModeSteered() && !IdleCamOn();
 }
-// Idle does not build nor draw the scene while the screen is fully faded out (CCamera::GetScreenFadeStatus() == 2 at
-// 0x53E9BE: fade alpha, TheCamera +0xBFC, at 255), so the drawn frames do not reach CameraEveryFrame then. The fade
-// itself is run by the camera update: left to the frames, it stayed black for ever after walking through a door. The
-// tick keeps its own camera update while the screen is black, and also whenever the frames since the previous tick
-// did not run the one they owed (anything else that skips the scene).
+// Idle does not draw the scene while the screen is fully black (fade alpha, TheCamera +0xBFC, at 255), so the drawn
+// frames do not reach CameraEveryFrame, and the fade itself is run by the camera update: the tick keeps it then, and
+// whenever the frames since the previous tick did not run the one they owed.
 bool g_camOwedPrev = false, g_camRan = false;
 void __fastcall HookedCameraProcess(void* self, void* edx) {
     const bool black = *reinterpret_cast<const float*>(ADDR_TheCamera + 0xBFC) >= 254.5f;
     const bool missed = g_camOwedPrev && !g_camRan;
     if (CamFrameWanted() && !black && !missed) { g_camOwed = true; g_camRan = false; return; }   // run by the drawn frames
-    // Back on the tick camera (a door fade, a camera that is not steered): the mouse movement the drawn frames already
-    // gave the camera is not given to it a second time (the view jumped once).
+    // Back on the tick camera: the mouse moves the drawn frames already used are not given to it a second time.
     MouseState& n = *reinterpret_cast<MouseState*>(ADDR_NewMouse);
     const MouseState read = n;
     if (g_mouseHasAcc) n = g_mouseFresh;
     g_origCameraProcess(self, edx);
     n = read;
+}
+// Zoom of the sniper and of the photo camera with the wheel. A notch moves the zoom target and also gives the zoom button
+// for the whole tick; the game ignores that button on the frame that saw the notch. The other drawn frames of the tick
+// took it and put the target back, so it is hidden from them when it comes from the wheel. The view asks for it at two
+// places (IsZoomOut, IsZoomIn).
+constexpr uintptr_t SITE_ZoomKey[2] = {0x51085A, 0x5108E2}, EXPECT_ZoomKey[2] = {0x540B80, 0x540B30};
+using ZoomKeyFn = bool(__fastcall*)(void*, void*);
+ZoomKeyFn g_origZoomKey[2] = {};
+float g_tickWheel = 0.0f;   // the wheel movement of the last tick
+bool WheelGaveZoomKey() {
+    if (!g_camLive || g_tickWheel == 0.0f) return false;
+    // CControllerConfigManager (0xB70198)::GetMouseButtonAssociatedWithAction: 4 = wheel up, 5 = wheel down
+    auto button = reinterpret_cast<int(__thiscall*)(uintptr_t, int)>(0x52F580);
+    const int want = g_tickWheel > 0.0f ? 4 : 5;
+    return button(0xB70198, 8) == want || button(0xB70198, 9) == want;
+}
+template <int I> bool __fastcall HookedZoomKey(void* pad, void* edx) {
+    return !WheelGaveZoomKey() && g_origZoomKey[I](pad, edx);
+}
+// Two waits of the cameras on foot count whole milliseconds of the time step (0x50A22F: before the view goes back behind
+// the player; 0x5224F6: before the shoulder is changed back). What the cut drops goes to the next frame.
+constexpr uintptr_t SITE_CamMs[2] = {0x50A22F, 0x5224F6}, EXPECT_Ftol = 0x821B40;
+void* g_origCamMs[2] = {};
+double g_camMsLeft[2] = {};
+int __cdecl CamWholeMs(int which, double ms) {
+    double& left = g_camMsLeft[which];
+    if (!(ms >= 0.0 && ms < 1000.0)) { left = 0.0; return int(ms); }
+    const double all = ms + (g_camLive ? left : 0.0);
+    const int whole = int(all);
+    left = g_camLive ? all - whole : 0.0;
+    return whole;
+}
+// _ftol: value on the FPU stack in, eax out, ecx kept. (Written twice: a template parameter in __asm is read as an address.)
+__declspec(naked) void HookedCamMs0() {
+    __asm {
+        push ecx
+        sub esp, 8
+        fstp qword ptr [esp]
+        push 0
+        call CamWholeMs
+        add esp, 12
+        xor edx, edx
+        pop ecx
+        ret
+    }
+}
+__declspec(naked) void HookedCamMs1() {
+    __asm {
+        push ecx
+        sub esp, 8
+        fstp qword ptr [esp]
+        push 1
+        call CamWholeMs
+        add esp, 12
+        xor edx, edx
+        pop ecx
+        ret
+    }
 }
 int g_mapWheel = 0;   // wheel notches on the pause menu's map not taken yet (+ in, - out)
 void __fastcall HookedUpdateMouse(void* self, void* edx) {
@@ -1940,11 +2204,9 @@ void __fastcall HookedUpdateMouse(void* self, void* edx) {
         n.wheelUp |= uint8_t(g_mouseAccUp); n.wheelDown |= uint8_t(g_mouseAccDown);
         *reinterpret_cast<MouseState*>(ADDR_OldMouse) = g_mouseTickPrev;
     }
-    // Map of the pause menu (FrontEndMenuManager 0xBA6748, page +0x15D == 5): CMenuManager zooms on a wheel notch
-    // (0x57764B / 0x57797E) only if more than 20 ms of CTimer::m_snTimeInMillisecondsPauseMode (0xB7CB7C) passed since
-    // 0xBA8280, which it moves to now at the end of every frame where that is so (0x578C6F). At 30 fps every frame
-    // passes; at 240 fps one in five does and the other notches were lost (the map barely zoomed). A notch is kept here
-    // until a frame that takes it, one per frame.
+    // Map of the pause menu (CMenuManager 0xBA6748, page +0x15D == 5): a wheel notch is only taken if more than 20 ms of
+    // menu time (0xB7CB7C) passed since the last pass (0xBA8280), so most were lost at high frame rates. It is kept until
+    // a frame that takes it.
     if (*reinterpret_cast<const uint8_t*>(ADDR_MenuActive) && *reinterpret_cast<const int8_t*>(0xBA6748 + 0x15D) == 5) {
         if (n.wheelUp && g_mapWheel < 8) ++g_mapWheel;
         if (n.wheelDown && g_mapWheel > -8) --g_mapWheel;
@@ -1956,15 +2218,65 @@ void __fastcall HookedUpdateMouse(void* self, void* edx) {
     } else {
         g_mapWheel = 0;
     }
+    g_tickWheel = n.z;
     g_mouseHasAcc = g_mouseSub;
     g_mouseAcc[0] = g_mouseAcc[1] = g_mouseAcc[2] = 0.0f;
     g_mouseAccUp = g_mouseAccDown = g_mouseSub = false;
     g_mouseTickPrev = n;
 }
-// CheatMenu takes the mouse while its menu is shown by turning this call (0x541DD7) into NOPs, and when it is hidden
-// writes a fresh call to the game's CPad::UpdateMouse: the hook above (and any other mod's on that call) was gone, so
-// the map zoomed badly again and the camera got a stale read of the mouse on tick frames. Checked on every frame: a
-// call straight to the game's function is pointed at the hook again (which still chains to what it found first).
+// Held keys (or the mouse at the edge) scroll and zoom that map by a fixed amount per pass. The pass is run on every frame
+// and only the share of a 30 fps frame is kept of what it moved (5 floats at +0x64). A wheel notch keeps its whole step.
+constexpr uintptr_t SITE_MapMove = 0x58008D, EXPECT_MapMove = 0x5773D0;
+using MapMoveFn = void(__fastcall*)(void*, void*, int, int);
+MapMoveFn g_origMapMove = nullptr;
+LONGLONG QpcPer30th() {
+    static LARGE_INTEGER f;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    return f.QuadPart / 30;
+}
+void __fastcall HookedMapMove(void* self, void* edx, int a, int b) {
+    static LONGLONG last = 0;
+    auto* menu = static_cast<uint8_t*>(self);
+    if (static_cast<int8_t>(menu[0x15D]) != 5) { g_origMapMove(self, edx, a, b); return; }
+    const LONGLONG now = FrameQpc();
+    double share = last ? double(now - last) / double(QpcPer30th()) : 1.0;
+    last = now;
+    if (!(share >= 0.0 && share < 1.0)) share = 1.0;
+    float* v = reinterpret_cast<float*>(menu + 0x64);
+    float before[5];
+    std::memcpy(before, v, sizeof before);
+    uint32_t& lastPass = *reinterpret_cast<uint32_t*>(0xBA8280);
+    const uint32_t ms = *reinterpret_cast<const uint32_t*>(0xB7CB7C);
+    lastPass = ms - 21;
+    g_origMapMove(self, edx, a, b);
+    lastPass = ms - 21;
+    const MouseState& n = *reinterpret_cast<const MouseState*>(ADDR_NewMouse);
+    // A pass cut short by the edge of the map must still reach it: each value moves by its share of a whole pass.
+    static float whole[5] = {};
+    const bool cut = share < 1.0 && !n.wheelUp && !n.wheelDown;
+    for (int i = 0; i < 5; ++i) {
+        const float move = v[i] - before[i], size = std::fabs(move);
+        if (!cut || size == 0.0f) { whole[i] = 0.0f; continue; }
+        if (size > whole[i]) whole[i] = size;
+        const float step = whole[i] * float(share);
+        if (step < size) v[i] = before[i] + (move < 0.0f ? -step : step);
+    }
+}
+// Menu sliders held with the mouse move one step (1/16) per frame: 30 steps a second at most, the first one at once.
+constexpr uintptr_t SITE_MenuSlider = 0x580215, EXPECT_MenuSlider = 0x573440;
+using MenuSliderFn = void(__fastcall*)(void*, void*, int);
+MenuSliderFn g_origMenuSlider = nullptr;
+void __fastcall HookedMenuSlider(void* self, void* edx, int dir) {
+    static LONGLONG lastAsked = 0, next = 0;
+    const LONGLONG now = FrameQpc(), period = QpcPer30th();
+    if (now - lastAsked > 3 * period) next = now;   // a new press
+    lastAsked = now;
+    if (now < next) return;
+    next = (now - next > period ? now : next) + period;
+    g_origMenuSlider(self, edx, dir);
+}
+// CheatMenu turns this call into NOPs while its menu is shown, then writes a plain call to CPad::UpdateMouse: our hook was
+// gone. A call straight to the game's function is pointed at the hook again.
 bool MouseCallRemoved() { return *reinterpret_cast<const uint8_t*>(SITE_UpdateMouse) != 0xE8; }   // NOPs: another mod holds the mouse
 void KeepMouseHook() {
     if (!g_camHooks || MouseCallRemoved()) return;
@@ -1979,8 +2291,7 @@ void KeepMouseHook() {
     static bool logged = false;
     if (!logged) { logged = true; Log("mouse hook put back: another mod (CheatMenu) had reset the call to CPad::UpdateMouse"); }
 }
-// The player's heading as the camera left it: the rotation rows of its CMatrix (CPlaceable +0x14) and of the modelling
-// matrix of its RwFrame (RwObject +0x18, frame at +4, matrix rows at +0x10).
+// The player's heading as the camera left it: the rotation rows of its CMatrix and of its RwFrame's modelling matrix.
 constexpr uintptr_t ADDR_PlayerPed = 0xB7CD98;   // CWorld::Players[0].m_pPed
 struct AimHeading { uintptr_t ped = 0; float mat[12], frame[12]; float pos[3]; bool valid = false; } g_aimHeading;
 float* PedMatrix(uintptr_t ped) { return *reinterpret_cast<float**>(ped + 0x14); }
@@ -1998,11 +2309,8 @@ void KeepAimHeading(uintptr_t ped) {
     std::memcpy(g_aimHeading.pos, m + 12, sizeof g_aimHeading.pos);
     g_aimHeading.ped = ped; g_aimHeading.valid = true;
 }
-// The aiming cameras turn the player themselves (CPlaceable::SetHeading, 0x43E0C0) only for some weapons: in
-// CCam::Process_AimWeapon (0x521500) only when the weapon is not aimed with the arm (CWeaponInfo flag 2: pistols,
-// Uzi, Tec-9, sawn-off are) and is not a melee weapon; with the others the simulation turns him (tasks). Putting back
-// the heading of the last frame then undid every turn of the simulation: the player stayed facing one way while the
-// camera turned, and walking while aiming went wrong. It is only put back after a frame whose camera turned him.
+// The aiming cameras turn the player themselves (CPlaceable::SetHeading) only for the weapons aimed with the arm; with the
+// others the simulation turns him. The last frame's heading is only put back after a frame whose camera turned him.
 constexpr uintptr_t SITE_CamSetHeading[3] = {0x5226AE, 0x522C43, 0x517713}, EXPECT_SetHeading = 0x43E0C0;
 using SetHeadingFn = void(__fastcall*)(void*, void*, float);
 SetHeadingFn g_origCamSetHeading[3] = {};
@@ -2014,8 +2322,7 @@ template <int I> void __fastcall HookedCamSetHeading(void* self, void* edx, floa
 void PutAimHeading(uintptr_t ped) {
     if (!g_aimHeading.valid || !ped || ped != g_aimHeading.ped) return;
     const uint16_t mode = *reinterpret_cast<const uint16_t*>(ADDR_TheCamera + 0x174 + 0x238 * *reinterpret_cast<const uint8_t*>(ADDR_TheCamera + 0x59) + 0xC);
-    // aiming on foot only (weapon, sniper, rocket launcher, M16 first person, heat seeker): from a vehicle the player
-    // follows the vehicle
+    // aiming on foot only: from a vehicle the player follows the vehicle
     if (!(mode == 53 || mode == 7 || mode == 8 || mode == 46 || mode == 51)) return;
     float* m = PedMatrix(ped); float* f = PedFrame(ped);
     if (!m || !f) return;
@@ -2025,23 +2332,17 @@ void PutAimHeading(uintptr_t ped) {
     std::memcpy(f + 4, g_aimHeading.frame, sizeof g_aimHeading.frame);
 }
 
-// Climbing: the camera aims at a point CTaskSimpleClimb::GetCameraTargetPos (0x67A390, called from CCamera::Process)
-// works out from the handhold and the time of the climb animation (task +0x2C: CAnimBlendAssociation, current time
-// at +0x20). That time only moves on ticks: run on every frame, the camera rose by steps 30 times a second during the
-// climb. The camera is given the blend of the last two ticks' times, like the shown entities.
-//
-// The start and the end of the climb change what the camera aims at in one step (measured): the first tick of the
-// climb swaps the player's position (the shown one, blended) for that point at the handhold, about 1 m higher and
-// further; the tick that ends it puts the player on top at once, while the blend moves the shown player up there
-// during the next tick, and the camera, aiming at the shown player again, dropped by 1 m and came back up. In the
-// original game both are one 30 fps step among the others; at a high frame rate they were one jerk. So the first tick
-// of the climb slides the aimed point from the shown player to the handhold point, and during the tick that ends it
-// the camera aims at the player's real place.
+// Climbing: the camera aims at a point CTaskSimpleClimb::GetCameraTargetPos works out from the handhold and the time of
+// the climb animation (task +0x2C: CAnimBlendAssociation, time +0x20), which only moves on ticks: the camera gets the
+// blend of the last two ticks' times.
+// The aimed point jumps by about 1 m when the climb starts (from the player to the handhold) and when it ends (the player
+// is put on top at once). The first tick of the climb slides from one to the other; during the tick that ends it, the
+// camera aims at the player's real place.
 constexpr uintptr_t ADDR_GetTaskClimb = 0x601180;   // CTask* CPedIntelligence::GetTaskClimb()  thiscall
 constexpr uintptr_t SITE_ClimbTarget = 0x5273A1, EXPECT_ClimbTarget = 0x67A390;   // in CCamera::Process
 struct ClimbCam { uintptr_t anim = 0; float prev = 0, curr = 0; bool climbing = false, starting = false, ended = false; } g_climbCam;
 uintptr_t PlayerClimbTask() {
-    __try {   // the player may be rebuilt (loading a save): never crash over a camera detail
+    __try {   // the player may be rebuilt (loading a save)
         const uintptr_t ped = *reinterpret_cast<const uintptr_t*>(ADDR_PlayerPed);
         if (!ped) return 0;
         void* intel = *reinterpret_cast<void**>(ped + 0x47C);
@@ -2077,14 +2378,10 @@ void __fastcall HookedClimbTarget(void* task, void* edx, void* ped, float* out) 
     for (int k = 0; k < 3; ++k) out[k] = m[12 + k] + (out[k] - m[12 + k]) * w;
 }
 
-// The cameras behind CJ and behind a vehicle swing round to his heading / the way the vehicle goes. Each run, they
-// turn the angle they want this step (target - beta, a step in proportion to the time step) into a turn speed by
-// dividing it by max(1, CTimer::ms_fTimeStep): by the time step at 30 fps (1.67), but by 1 above 50 fps. Run on every
-// drawn frame (time step 0.28 at 180 fps) the camera came round 3.6 times too slowly and had to be helped with the
-// mouse. The 1.0 of that max() is read from here instead: 1 for the game's own runs, a floor of 0.01 on the drawn
-// frames, so the speed is the step divided by the time step at any frame rate.
-// Process_FollowPed_SA 0x52381D/0x523830, Process_FollowCar_SA 0x524FD7/0x524FEA, its sibling at 0x525E50
-// (0x5262C1/0x5262D4): "fld dword ptr [0x858624]" (1.0) on both sides of "fcomp [0xB7CB5C]".
+// The cameras behind CJ and behind a vehicle divide the step they want by max(1, CTimer::ms_fTimeStep) to get a turn speed:
+// above 50 fps that is 1 and they came round too slowly. The 1.0 of that max() is read from here instead: 1 for the game's
+// own runs, almost 0 on the drawn frames.
+// Process_FollowPed_SA (first two), Process_FollowCar_SA (next two), its sibling at 0x525E50 (last two).
 constexpr uintptr_t SITE_CamMinStep[6] = {0x52381D, 0x523830, 0x524FD7, 0x524FEA, 0x5262C1, 0x5262D4};
 float g_camMinStep = 1.0f;
 bool PatchCamMinStep() {
@@ -2105,9 +2402,25 @@ bool PatchCamMinStep() {
     return true;
 }
 
+// The same two cameras drop what is too small on each run: a turn speed under 0.0001 (first four) and an angle that moved
+// by less than 0.0001 rad (last four). A drawn frame moves less than that at very high frame rates and the camera waited
+// before following: the limits, only used there, shrink with the time the frame stands for.
+constexpr uintptr_t ADDR_CamLimits[8] = {0x8CCE7C, 0x8CCE78, 0x8CCEBC, 0x8CCEB4, 0x8CCE70, 0x8CCE68, 0x8CCEAC, 0x8CCEA4};
+struct CamLimits {
+    float saved[8];
+    explicit CamLimits(float share) {
+        for (int i = 0; i < 8; ++i) {
+            float& v = *reinterpret_cast<float*>(ADDR_CamLimits[i]);
+            saved[i] = v;
+            v *= share;
+        }
+    }
+    ~CamLimits() { for (int i = 0; i < 8; ++i) *reinterpret_cast<float*>(ADDR_CamLimits[i]) = saved[i]; }
+};
+
 void CameraEveryFrame() {
     const bool live = g_camOwed && CamFrameWanted();
-    if (live != g_camLive) {   // from the blend to the live camera or back: nothing kept from the other way
+    if (live != g_camLive) {   // nothing kept from the other way
         g_camLive = live;
         Interp::ForgetCamera();
         RestoreFov();
@@ -2129,22 +2442,19 @@ void CameraEveryFrame() {
         g_mouseAccUp |= n.wheelUp != 0; g_mouseAccDown |= n.wheelDown != 0;
         g_mouseSub = true;
         // a button pressed at the last tick is "just pressed" until the next one: only the tick frame may see that
-        // (change of view: once per press, not once per drawn frame)
         std::memcpy(oldState, pad + 0x30, 0x30);
         std::memcpy(pad + 0x30, pad, 0x30);
     }
     float& step = *reinterpret_cast<float*>(ADDR_TimeStepF);
     const float savedStep = step;
-    step = g_tickStep * SplitFrac(g_camSplit);
-    // The aiming cameras turn the player to where they aim, and place themselves from the player's heading and from a
-    // bone of the player. The tick puts both back as the game simulated them (another heading, by a few degrees; the
-    // skeleton one tick ahead): run on the tick frame from there, the camera stood a few millimetres aside, 30 times a
-    // second (a fast left-right shake while aiming). The camera always starts from the heading it gave the player on
-    // the last frame (on the drawn frames too: while turning, the blend of the ticks put another one), and on the
-    // tick frame from the skeleton that frame showed (see Interp::SwapShownPlayerSkeleton).
+    const float share = float(SplitFrac(g_camSplit));
+    step = g_tickStep * share;
+    // The aiming cameras turn the player and place themselves from his heading and one of his bones. The tick puts both
+    // back as simulated: the camera shook left and right. It starts from the heading it left on the last frame, and on the
+    // tick frame from the skeletons that frame showed (Interp::ShowKeptSkeletons).
     const uintptr_t player = *reinterpret_cast<const uintptr_t*>(ADDR_PlayerPed);
-    PutAimHeading(player);   // every frame: the blend of the ticks' headings (rotating) is not where the camera left it
-    const bool skel = tickFrame && Interp::SwapShownPlayerSkeleton();
+    PutAimHeading(player);
+    if (tickFrame) Interp::ShowKeptSkeletons(true);
     g_camTurnedPlayer = false;
     float* climbTime = g_climbCam.anim && PlayerClimbAnim() == g_climbCam.anim ? reinterpret_cast<float*>(g_climbCam.anim + 0x20) : nullptr;
     const float climbReal = climbTime ? *climbTime : 0.0f;
@@ -2158,14 +2468,14 @@ void CameraEveryFrame() {
         if (!Interp::RealPosition(player, playerPos)) playerPos = nullptr;
     }
     g_camMinStep = 0.01f;
-    { ClockShift shift; g_origCameraProcess(reinterpret_cast<void*>(ADDR_TheCamera), nullptr); }
+    { ClockShift shift; CamLimits limits(share); g_origCameraProcess(reinterpret_cast<void*>(ADDR_TheCamera), nullptr); }
     g_camMinStep = 1.0f;
     if (playerPos) std::memcpy(playerPos, shownPos, sizeof shownPos);
     g_climbEase = false;
     if (climbTime) *climbTime = climbReal;
-    if (skel) Interp::SwapShownPlayerSkeleton();
+    if (tickFrame) Interp::ShowKeptSkeletons(false);
     if (g_camTurnedPlayer || !g_camHeadingHooks) KeepAimHeading(player);
-    else g_aimHeading.valid = false;   // the simulation turns him (weapon aimed with the arm): leave its heading
+    else g_aimHeading.valid = false;   // the simulation turns him: leave its heading
     if (player) Interp::NoteShownByCamera(player);
     g_camRan = true;
     step = savedStep;
@@ -2175,8 +2485,7 @@ void CameraEveryFrame() {
 
 void __cdecl HookedConstructList() {
     Telemetry::Stamp(Telemetry::M_ListStart);
-    // The sea fills draw buckets in this function once per simulated frame and the buckets are emptied when drawn,
-    // so on render-only frames it has to run again or the water is missing.
+    // The sea fills draw buckets here once per tick, emptied when drawn: run again on render-only frames.
     if (g_logicHz > 0 && g_renderOnly && g_waterRedo) { reinterpret_cast<void(__cdecl*)()>(SITE_WaterFn)(); RestoreWaterCounter(); }
     const double t0 = Interp::NowUs();
     if (g_interpolate) Interp::ApplyEntities(TickAlpha());
@@ -2201,8 +2510,7 @@ void __cdecl HookedConstructList() {
     Telemetry::Stamp(Telemetry::M_ListEnd);
 }
 
-// CRealTimeShadowManager::Update (0x706AB0, thiscall on 0xC40350) draws the ped shadows from their skeletons right
-// after PreRender: the skeletons are blended just before it, or the shadows keep the 30 Hz pose.
+// CRealTimeShadowManager::Update draws the ped shadows from their skeletons right after PreRender: blended just before.
 constexpr uintptr_t SITE_RtShadows = 0x53EA0D, EXPECT_RtShadows = 0x706AB0;
 using RtShadowsFn = void(__fastcall*)(void*, void*);
 RtShadowsFn g_origRtShadows = nullptr;
@@ -2211,27 +2519,21 @@ void __fastcall HookedRtShadows(void* self, void* edx) {
     if (g_interpolate && !g_hierDone) { Interp::ApplyHierarchies(!g_renderOnly, TickAlpha()); g_hierDone = true; }
     g_origRtShadows(self, edx);
 }
-// Props held by peds (bottle, cigarette, box...): just before the shadows, 0x563430 runs
-// CPedIntelligence::ProcessAfterPreRender (0x6019B0) for every ped, which puts the held object (task
-// TASK_SIMPLE_HOLD_ENTITY, 0x133) on the hand bone. The skeletons were blended only after it: the prop followed the
-// 30 Hz hand. They are blended before it now.
+// CPedIntelligence::ProcessAfterPreRender puts the props held by peds (bottle, cigarette, box...) on the hand bone, before
+// the shadows: the skeletons are blended before it too.
 constexpr uintptr_t SITE_PedsAfterPreRender = 0x53EA03, EXPECT_PedsAfterPreRender = 0x563430;
 VoidFn g_origPedsAfterPreRender = nullptr;
 void __cdecl HookedPedsAfterPreRender() {
     if (g_interpolate && !g_hierDone) { Interp::ApplyHierarchies(!g_renderOnly, TickAlpha()); g_hierDone = true; }
     g_origPedsAfterPreRender();
 }
-// Hands of a cyclist: CBmx::ProcessDrivingAnims (0x6BFB50, run by the simulation) raises two flags of the bike
-// (+0x7B4 / +0x7B5), and ProcessAfterPreRender then calls 0x6B7F90 (at 0x601B91, thiscall bike, ped; ret 4), which
-// bends the arms so the hands hold the handlebar and clears the flags. It ran once per tick: on the tick frame the arms
-// were bent onto the handlebar, on the other frames the blended skeleton had the animation's arms (2.6 cm off standing
-// still, 10 cm riding): the arms shook 30 times a second. The flags of the tick are given again on the other frames,
-// so the arms are bent onto the shown handlebar on every frame, after the blend (as the game does at its own rate).
+// Hands of a cyclist: CBmx::ProcessDrivingAnims, in the tick, raises two flags of the bike (+0x7B4 / +0x7B5);
+// ProcessAfterPreRender then calls 0x6B7F90, which bends the arms onto the handlebar and clears them. The tick's flags are
+// given again on the other frames, otherwise the arms shook.
 constexpr uintptr_t SITE_BikeHands = 0x601B91, EXPECT_BikeHands = 0x6B7F90;
 using BikeHandsFn = void(__fastcall*)(void*, void*, void*);
 BikeHandsFn g_origBikeHands = nullptr;
-// The table holds the bikes of the last tick frame (emptied at the first call after each tick): with 16 places that
-// wrapped round, a 17th cyclist on screen pushed out another one, whose arms shook again.
+// The bikes of the last tick frame (emptied at the first call after each tick).
 struct BikeHands { uint8_t* bike; uint8_t flags[2]; };
 constexpr int MaxBikeHands = 64;
 BikeHands g_bikeHands[MaxBikeHands];
@@ -2257,11 +2559,9 @@ void __fastcall HookedBikeHands(void* bike, void* edx, void* ped) {
     g_origBikeHands(bike, edx, ped);
 }
 
-// Script menus (shops: clothes, Ammu-Nation, barber...): CHud::Draw (call at 0x58FCDA) runs CMenuSystem::Process
-// (0x582630, cdecl, menu id) on every drawn frame, and it reads a press as "down now, up before" (CPad New/OldState,
-// the keyboard's NewKeyState 0xB73190 / OldKeyState 0xB72F20, the mouse). Those only change on ticks: one press
-// counted on every drawn frame of its tick, the highlight raced down the list and the sound played several times.
-// On frames without a tick the menu sees "before" = "now", so a press counts once.
+// Script menus (shops: clothes, Ammu-Nation, barber...): CMenuSystem::Process runs on every drawn frame and reads a press
+// as "down now, up before", states that only change on ticks: one press counted several times. On frames without a tick
+// the menu sees "before" = "now".
 constexpr uintptr_t SITE_MenuSystem = 0x58FCDA, EXPECT_MenuSystem = 0x582630;
 constexpr uintptr_t ADDR_NewKeys = 0xB73190, ADDR_OldKeys = 0xB72F20, SIZE_Keys = 0x270;
 using MenuSystemFn = void(__cdecl*)(int);
@@ -2297,12 +2597,8 @@ char __cdecl HookedCameraBegin(uint32_t a, uint32_t b, uint32_t c, uint32_t d, u
 }
 
 // ---- loading a save / starting a new game ---------------------------------------------------------------------
-// CGame::ShutDownForRestart (0x53C550, called at 0x748E04 and 0x748E3E in the main loop and at 0x53C758) frees the
-// world before a save is loaded or a new game starts: peds, vehicles, objects, and the effect systems (Fx_c::Reset,
-// 0x49EAE0, destroys every FxSystem_c and creates new ones). Particles still waiting for their frame (ReleaseParticles)
-// were then given to systems that no longer existed. Around that call the real state is put back while the entities
-// still exist, then everything kept from the last ticks is forgotten (the menu tick's Interp::Reset only covers the
-// blend tables, and only when the load goes through the menu).
+// CGame::ShutDownForRestart frees the world (entities, effect systems). The real state is put back before it, while the
+// entities still exist, then everything kept from the last ticks is forgotten.
 constexpr uintptr_t SITE_Restart[3] = {0x748E04, 0x748E3E, 0x53C758}, EXPECT_Restart = 0x53C550;
 VoidFn g_origRestart[3] = {};
 void ForgetAll() {
@@ -2316,6 +2612,7 @@ void ForgetAll() {
     for (auto& r : g_ropeCurr) r.used = false;
     for (auto& p : g_paneCurr) p.used = false;
     g_birdTick = ~0u;
+    for (auto& s : g_streaks) s = StreakPast{};
     for (auto& h : g_heliTgt) { h.veh = nullptr; h.set = false; }
     g_climbCam = ClimbCam{};
     g_aimHeading.valid = false;
@@ -2340,11 +2637,15 @@ template <int I> void __cdecl HookedRestart() {
 }
 
 // Precise frame cap: sleep for most of the wait, spin for the last ~1.5 ms.
+// The intro pictures fade in 50 pictures paced by the monitor only: held at 60 per second, never while playing (state 9).
+constexpr uintptr_t ADDR_SplashFading = 0xBAB31C;
 void LimitFrame() {
-    if (g_fpsCap <= 0) return;
+    const bool splash = *reinterpret_cast<const volatile uint8_t*>(ADDR_SplashFading) != 0 && *reinterpret_cast<const int*>(ADDR_GameState) < 9;
+    const int cap = splash && (g_fpsCap <= 0 || g_fpsCap > 60) ? 60 : g_fpsCap;
+    if (cap <= 0) return;
     static LARGE_INTEGER freq, next;
     if (!freq.QuadPart) { QueryPerformanceFrequency(&freq); timeBeginPeriod(1); }
-    const LONGLONG period = freq.QuadPart / g_fpsCap;
+    const LONGLONG period = freq.QuadPart / cap;
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     if (next.QuadPart && now.QuadPart < next.QuadPart) {
         for (;;) {
@@ -2360,8 +2661,8 @@ void LimitFrame() {
 }
 
 // ---- startup video mode and frame limiter ------------------------------------------------------------------
-// psSelectDevice (0x746190) takes the video mode saved in gta_sa.set (CMenuManager::m_nPrefsVideoMode) if the list of
-// usable modes (0x745AF0) accepts it. Right after that list is built, the mode matching the desktop is put there.
+// psSelectDevice takes the video mode saved in gta_sa.set if the list of usable modes accepts it. Right after that list is
+// built, the mode matching the desktop is put there.
 constexpr uintptr_t SITE_VideoModes = 0x74629C, EXPECT_VideoModes = 0x745AF0;
 constexpr uintptr_t ADDR_PrefsVideoMode = 0xBA6820;
 constexpr uintptr_t ADDR_RwEngineGetNumVideoModes = 0x7F2CC0, ADDR_RwEngineGetVideoModeInfo = 0x7F2CF0;
@@ -2370,9 +2671,22 @@ struct RwVideoMode { int width, height, depth, flags, refRate, format, pad[4]; }
 using VideoModesFn = const int*(__cdecl*)();
 VideoModesFn g_origVideoModes = nullptr;
 bool g_noFrameLimiter = true;
-// The mode put there at startup. It was put there on every start, so a resolution picked in the game's menu was lost
-// at the next one. When the menu changes it (CMenuManager::m_nPrefsVideoMode), DesktopResolution=0 is written to the
-// ini: the game's own choice is kept from then on (CheckVideoModeChoice, from Present).
+// Idle starts by waiting until 14 ms went by since the last frame ("cmp eax, 14 / jb"), whatever the limiter's setting:
+// ~71 fps at most. NoFrameLimiter=1 removes the wait (SilentPatch does too).
+constexpr uintptr_t SITE_FrameDelay = 0x53E94A;
+bool PatchFrameDelay() {
+    static const uint8_t expect[5] = {0x83, 0xF8, 0x0E, 0x72, 0xE1};
+    auto* p = reinterpret_cast<uint8_t*>(SITE_FrameDelay);
+    if (std::memcmp(p, expect, 5) != 0) return false;
+    DWORD old;
+    if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old)) return false;
+    p[3] = p[4] = 0x90;
+    VirtualProtect(p, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 5);
+    return true;
+}
+// The mode put there at startup. When the game's menu changes it, DesktopResolution=0 is written to the ini: that choice
+// is kept from then on.
 int g_forcedVideoMode = -1;
 void CheckVideoModeChoice() {
     if (g_forcedVideoMode < 0) return;
@@ -2413,15 +2727,20 @@ HRESULT WINAPI HookedPresent(void* dev, const RECT* src, const RECT* dst, HWND w
     UpdatePrevCam();   // this frame's camera, for the next frame's spark streaks
     ++g_presentCount;
     Telemetry::OnFrame();
-    if (g_borderless && g_bwnd) {   // the game restyles its window at times (caption/border): keep it borderless
-        static unsigned n = 0;
-        if ((++n & 15) == 0) {
+    // The game restyles its window at times: keep it borderless. A minimized window is left alone.
+    if (g_borderless && g_bwnd) {
+        static unsigned n = 0, logged = 0;
+        if ((++n & 15) == 0 && IsWindow(g_bwnd) && !IsIconic(g_bwnd)) {
             const LONG st = GetWindowLongW(g_bwnd, GWL_STYLE);
             RECT r{}; GetWindowRect(g_bwnd, &r);
             if ((st & (WS_CAPTION | WS_THICKFRAME)) || r.left != g_bx || r.top != g_by || r.right - r.left != g_bw || r.bottom - r.top != g_bh) {
                 SetWindowLongW(g_bwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
                 SetWindowPos(g_bwnd, HWND_TOP, g_bx, g_by, g_bw, g_bh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-                Log("borderless window re-applied (style %08lX rect %ld,%ld %ldx%ld)", st, r.left, r.top, r.right - r.left, r.bottom - r.top);
+                if (logged < 20) {
+                    ++logged;
+                    Log("borderless window re-applied (style %08lX rect %ld,%ld %ldx%ld)%s", st, r.left, r.top, r.right - r.left,
+                        r.bottom - r.top, logged == 20 ? ", not logged any more" : "");
+                }
             }
         }
     }
@@ -2430,9 +2749,8 @@ HRESULT WINAPI HookedPresent(void* dev, const RECT* src, const RECT* dst, HWND w
     Telemetry::Stamp(Telemetry::M_WaitEnd);
     const HRESULT hr = g_origPresent(dev, src, dst, wnd, dirty);
     if (g_vsync && g_fpsCap <= 0) {
-        // VSync paces the frames: each one is shown one refresh after the previous. The next frame is blended for that
-        // moment on an even grid of refreshes (not "now" when it starts: tick frames start later, the simulation runs
-        // first, but are shown on the same beat), pulled gently towards the real Present times so it never drifts.
+        // VSync paces the frames: the next one is blended for one refresh later, on an even grid (tick frames start later
+        // but are shown on the same beat), pulled gently towards the real Present times.
         static LARGE_INTEGER freq;
         if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
@@ -2454,43 +2772,52 @@ HWND GameWindow() {
     return ps ? *reinterpret_cast<const HWND*>(ps) : nullptr;
 }
 
-HRESULT WINAPI HookedCreateDevice(void* d3d, UINT adapter, UINT type, HWND wnd, DWORD flags,
-                                  PresentParams* pp, void** outDev) {
-    // another mod's own device (e.g. a dummy one on a hidden window to find the D3D9 functions): left as it is,
-    // and its window must not become "the game window" (F9 menu focus, borderless style, refresh rate)
+// Both CreateDevice hooks (ours at startup, the game's object in HookedEngineStart) end here with their own original.
+HRESULT CreateDeviceWith(CreateDeviceFn orig, void* d3d, UINT adapter, UINT type, HWND wnd, DWORD flags,
+                         PresentParams* pp, void** outDev) {
+    // The two hooks can call each other through another mod's function in the same slot: only the outer call works.
+    static bool inside = false;
+    if (inside) return orig(d3d, adapter, type, wnd, flags, pp, outDev);
+    inside = true;
+    // A device made for another window than the game's is another mod's (e.g. a dummy one to find the D3D9 functions):
+    // left as it is. The game makes its window before its device.
     const HWND devWnd = wnd ? wnd : (pp ? pp->hDeviceWindow : nullptr), game = GameWindow();
-    const bool ours = !game || devWnd == game;
+    const bool ours = game && devWnd == game;
     if (ours) {
         g_adapter = adapter;
         Fix(adapter, pp, "CreateDevice");
         if (wnd) { g_gameWnd = wnd; ApplyFpsCap(wnd); }
     } else Log("CreateDevice on another window (%p, not the game's %p): left as it is", devWnd, game);
-    HRESULT hr = g_origCreateDevice(d3d, adapter, type, wnd, flags, pp, outDev);
+    HRESULT hr = orig(d3d, adapter, type, wnd, flags, pp, outDev);
     if (ours && hr == 0 && pp) ApplyBorderless(pp->hDeviceWindow ? pp->hDeviceWindow : wnd, pp);
-    if (hr == 0 && outDev && *outDev && !g_origReset) {
+    // Reset and Present are hooked from the game's device only (LateHookDevice still covers a missed one).
+    if (ours && hr == 0 && outDev && *outDev && !g_origReset) {
         if (!PatchVTable(*outDev, VT_Reset, reinterpret_cast<void*>(&HookedReset),
                          reinterpret_cast<void**>(&g_origReset)))
             Log("failed to hook Reset");
     }
-    if (hr == 0 && outDev && *outDev && !g_origPresent) {
+    if (ours && hr == 0 && outDev && *outDev && !g_origPresent) {
         if (!PatchVTable(*outDev, VT_Present, reinterpret_cast<void*>(&HookedPresent),
                          reinterpret_cast<void**>(&g_origPresent)))
             Log("failed to hook Present");
     }
+    inside = false;
     return hr;
 }
 
-// Something else can take IDirect3D9::CreateDevice after the hook above and call the real one directly: a Windows
-// compatibility fix applied to gta_sa.exe (apphelp.dll, e.g. DWM8And16BitMitigation after a 16-bit video mode was
-// tried) did, and then Present was never hooked: no frame cap, 0 fps in the dev menu. Checked on every frame until
-// done: Present is hooked on the game's device (RwD3D9Device) and its window taken from the game, for the frame cap.
+HRESULT WINAPI HookedCreateDevice(void* d3d, UINT adapter, UINT type, HWND wnd, DWORD flags,
+                                  PresentParams* pp, void** outDev) {
+    return CreateDeviceWith(g_origCreateDevice, d3d, adapter, type, wnd, flags, pp, outDev);
+}
+
+// Something else can take IDirect3D9::CreateDevice and call the real one directly (seen: a Windows compatibility fix on
+// gta_sa.exe, apphelp.dll). Checked on every frame until done: Present is hooked on the game's device.
 void LateHookDevice() {
     if (g_origPresent) return;
     void* dev = GameDevice();
     const HWND wnd = GameWindow();
     if (!dev || !wnd) return;
-    // Reset is left alone: the device was not made borderless at its creation, and changing its parameters at Reset made
-    // the resets fail again and again (with the compatibility fix's wrapper), the game window losing focus and keyboard.
+    // Reset is left alone: the device was not made borderless, and changing its parameters then made the resets fail.
     if (!PatchVTable(dev, VT_Present, reinterpret_cast<void*>(&HookedPresent), reinterpret_cast<void**>(&g_origPresent))) {
         static bool failed = false;
         if (!failed) { failed = true; Log("failed to hook Present"); }
@@ -2501,8 +2828,50 @@ void LateHookDevice() {
     Log("the game's device was created without the CreateDevice hook (another module took that call): Present hooked afterwards");
 }
 
-// Every address in this file is for gta_sa.exe 1.0 US. On another exe (Steam, 1.01...) HookCall would still hook any
-// call it finds there and the game crashed at start. 1.0 US has 0x94BF at 0x82457C (checked on the clean exe).
+// RwEngineStart makes the game's device with the Direct3D object RwEngineOpen made before. The startup hook is in the
+// CreateDevice slot of our own object (Init); the game's can call another function (compatibility fix, another mod): it
+// is checked and hooked too, right before the device is made.
+constexpr uintptr_t SITE_EngineStart = 0x619D2E, EXPECT_EngineStart = 0x7F2E70, ADDR_RwD3D = 0xC97C20;
+using EngineStartFn = int(__cdecl*)();
+EngineStartFn  g_origEngineStart = nullptr;
+CreateDeviceFn g_origCreateDeviceGame = nullptr;
+
+HRESULT WINAPI HookedCreateDeviceGame(void* d3d, UINT adapter, UINT type, HWND wnd, DWORD flags,
+                                      PresentParams* pp, void** outDev) {
+    return CreateDeviceWith(g_origCreateDeviceGame, d3d, adapter, type, wnd, flags, pp, outDev);
+}
+
+// File name of the module holding this address, for the log ("?" if none).
+void ModuleName(const void* p, char* out, size_t n) {
+    char path[MAX_PATH] = "?";
+    HMODULE m = nullptr;
+    if (p && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                static_cast<LPCSTR>(p), &m))
+        GetModuleFileNameA(m, path, MAX_PATH);
+    const char* name = strrchr(path, '\\');
+    strcpy_s(out, n, name ? name + 1 : path);
+}
+
+int __cdecl HookedEngineStart() {
+    void* const d3d = *reinterpret_cast<void* const*>(ADDR_RwD3D);
+    if (d3d) {
+        void* const fn = VTable(d3d)[VT_CreateDevice];
+        if (fn != reinterpret_cast<void*>(&HookedCreateDevice) && fn != reinterpret_cast<void*>(&HookedCreateDeviceGame)) {
+            char now[MAX_PATH], startup[MAX_PATH];
+            ModuleName(fn, now, sizeof now);
+            ModuleName(reinterpret_cast<const void*>(g_origCreateDevice), startup, sizeof startup);
+            const bool sameKind = g_d3d && VTable(d3d) == VTable(g_d3d);
+            if (PatchVTable(d3d, VT_CreateDevice, reinterpret_cast<void*>(&HookedCreateDeviceGame),
+                            reinterpret_cast<void**>(&g_origCreateDeviceGame)))
+                Log("the game's Direct3D object (%s kind as ours) makes its device in %s, not through the startup hook (ours went to %s): hooked there too",
+                    sameKind ? "same" : "another", now, startup);
+            else Log("failed to hook the game's CreateDevice");
+        }
+    }
+    return g_origEngineStart();
+}
+
+// Every address in this file is for gta_sa.exe 1.0 US, which has 0x94BF at 0x82457C. Nothing is hooked on another exe.
 uint32_t ExeSignature() {
     __try { return *reinterpret_cast<const uint32_t*>(0x82457C); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
@@ -2527,9 +2896,8 @@ void Init(HMODULE self) {
     g_fpsCapSetting = static_cast<int>(GetPrivateProfileIntW(L"Renewed120", L"FpsCap", 0, ini));
     g_vsync = GetPrivateProfileIntW(L"Renewed120", L"VSync", 0, ini) != 0;
     if (g_vsync) {
-        // psCameraShowRaster (0x745240) asks RwCameraShowRaster for rwRASTERFLIPWAITVSYNC only when the frame limiter
-        // (0xBA6794) or 0xBAB318 is on: "push 0" at 0x745252 -> "push 1", so RenderWare itself sets the D3D present
-        // interval to one (setting it behind its back makes it reset the device on every frame)
+        // psCameraShowRaster asks for rwRASTERFLIPWAITVSYNC only when the frame limiter or 0xBAB318 is on: its
+        // "push 0" becomes "push 1", so RenderWare itself sets the D3D present interval.
         uint8_t* p = reinterpret_cast<uint8_t*>(0x745252);
         DWORD old;
         if (p[0] == 0x6A && p[1] == 0x00 && VirtualProtect(p, 2, PAGE_EXECUTE_READWRITE, &old)) {
@@ -2540,6 +2908,7 @@ void Init(HMODULE self) {
     } else Log("VSync: off");
     ApplyFpsCap(nullptr);
     const int askedHz = static_cast<int>(GetPrivateProfileIntW(L"Renewed120", L"LogicHz", 30, ini));
+    g_iniLogicHz = askedHz;
     g_logicHz = askedHz <= 0 ? 0 : (askedHz < MinLogicHz ? MinLogicHz : (askedHz > MaxLogicHz ? MaxLogicHz : askedHz));
     if (g_logicHz != askedHz && askedHz > 0) Log("LogicHz=%d is outside %d-%d: %d used", askedHz, MinLogicHz, MaxLogicHz, g_logicHz);
     if (!g_fixRefresh && !g_telemetry && g_fpsCapSetting < 0 && g_logicHz <= 0) { Log("all modules disabled"); return; }
@@ -2587,9 +2956,14 @@ void Init(HMODULE self) {
                 Log("water cannons blended (render patch=%d, rand hook=%d)", int(PatchCannonRender()), int(HookCannonRand()));
         } else Log("interpolation hooks FAILED, running without interpolation");
     }
+    if (HookCall(SITE_MapMove, reinterpret_cast<void*>(&HookedMapMove), reinterpret_cast<void**>(&g_origMapMove), EXPECT_MapMove) &&
+        HookCall(SITE_MenuSlider, reinterpret_cast<void*>(&HookedMenuSlider), reinterpret_cast<void**>(&g_origMenuSlider), EXPECT_MenuSlider))
+        Log("map and sliders of the menus at the same speed at any frame rate");
     if (g_logicHz > 0 && HookCall(SITE_PreRender, reinterpret_cast<void*>(&HookedPreRender), reinterpret_cast<void**>(&g_origPreRender), EXPECT_PreRender))
         Log("vehicle physics guard installed");
     if (g_logicHz > 0 && PatchSandSink()) Log("wheels sink into sand once per tick");
+    g_effectTiming = GetPrivateProfileIntW(L"Renewed120", L"EffectTiming", 1, ini) != 0;
+    InstallEffectTiming();
     if (g_logicHz > 0 &&
         HookCall(SITE_Restart[0], reinterpret_cast<void*>(&HookedRestart<0>), reinterpret_cast<void**>(&g_origRestart[0]), EXPECT_Restart) &&
         HookCall(SITE_Restart[1], reinterpret_cast<void*>(&HookedRestart<1>), reinterpret_cast<void**>(&g_origRestart[1]), EXPECT_Restart) &&
@@ -2613,6 +2987,12 @@ void Init(HMODULE self) {
             HookCall(SITE_CamSetHeading[1], reinterpret_cast<void*>(&HookedCamSetHeading<1>), reinterpret_cast<void**>(&g_origCamSetHeading[1]), EXPECT_SetHeading) &&
             HookCall(SITE_CamSetHeading[2], reinterpret_cast<void*>(&HookedCamSetHeading<2>), reinterpret_cast<void**>(&g_origCamSetHeading[2]), EXPECT_SetHeading);
         if (!g_camHeadingHooks) Log("camera heading hooks failed: the aiming heading is always kept");
+        if (HookCall(SITE_ZoomKey[0], reinterpret_cast<void*>(&HookedZoomKey<0>), reinterpret_cast<void**>(&g_origZoomKey[0]), EXPECT_ZoomKey[0]) &&
+            HookCall(SITE_ZoomKey[1], reinterpret_cast<void*>(&HookedZoomKey<1>), reinterpret_cast<void**>(&g_origZoomKey[1]), EXPECT_ZoomKey[1]))
+            Log("wheel zoom of the sniper and the photo camera kept for its whole tick");
+        if (HookCall(SITE_CamMs[0], reinterpret_cast<void*>(&HookedCamMs0), &g_origCamMs[0], EXPECT_Ftol) &&
+            HookCall(SITE_CamMs[1], reinterpret_cast<void*>(&HookedCamMs1), &g_origCamMs[1], EXPECT_Ftol))
+            Log("camera waits counted on every frame");
         if (!HookCall(SITE_ClimbTarget, reinterpret_cast<void*>(&HookedClimbTarget), reinterpret_cast<void**>(&g_origClimbTarget), EXPECT_ClimbTarget))
             Log("climb camera target hook failed: the camera jumps once when a climb starts");
         if (!PatchCamMinStep()) Log("camera turn speed patch failed: the camera comes round behind CJ / the vehicle slowly");
@@ -2641,6 +3021,8 @@ void Init(HMODULE self) {
         Log("smooth pickups installed (enabled=%d)", int(g_smoothClock));
     if (g_logicHz > 0 && HookCall(SITE_PickupFx2, reinterpret_cast<void*>(&HookedPickupFx2), reinterpret_cast<void**>(&g_origPickupFx2), EXPECT_PickupFx2))
         Log("smooth special pickups installed");
+    if (g_logicHz > 0 && HookCall(SITE_JetPackDraw, reinterpret_cast<void*>(&HookedJetPackDraw), reinterpret_cast<void**>(&g_origJetPackDraw), EXPECT_JetPackDraw))
+        Log("jetpack nozzles sway smoothly");
     if (g_logicHz > 0 && HookCall(SITE_MoneyFx, reinterpret_cast<void*>(&HookedMoneyFx), reinterpret_cast<void**>(&g_origMoneyFx), EXPECT_MoneyFx) &&
         HookCall(SITE_CollectFx, reinterpret_cast<void*>(&HookedCollectFx), reinterpret_cast<void**>(&g_origCollectFx), EXPECT_CollectFx))
         Log("money and collectables spin smoothly");
@@ -2680,9 +3062,11 @@ void Init(HMODULE self) {
         HookCall(SITE_RwBegin, reinterpret_cast<void*>(&HookedRwBegin), reinterpret_cast<void**>(&g_origRwBegin), EXPECT_RwBegin);
     }
     g_noFrameLimiter = GetPrivateProfileIntW(L"Renewed120", L"NoFrameLimiter", 1, ini) != 0;
+    if (g_noFrameLimiter && PatchFrameDelay()) Log("the game's 14 ms wait per frame (71 fps at most) removed");
     if (GetPrivateProfileIntW(L"Renewed120", L"DesktopResolution", 1, ini) != 0 &&
         HookCall(SITE_VideoModes, reinterpret_cast<void*>(&HookedVideoModes), reinterpret_cast<void**>(&g_origVideoModes), EXPECT_VideoModes))
         Log("desktop resolution at startup");
+    if (GetPrivateProfileIntW(L"Renewed120", L"SteadyStreetLamps", 0, ini) != 0) PatchSteadyLamps();
     g_forceHz = static_cast<int>(GetPrivateProfileIntW(L"Renewed120", L"ForceHz", 0, ini));
     g_windowMode = static_cast<int>(GetPrivateProfileIntW(L"Renewed120", L"WindowMode", 1, ini));
     Interp::SetVehicleParts(GetPrivateProfileIntW(L"Renewed120", L"VehicleParts", 1, ini) != 0);
@@ -2700,7 +3084,9 @@ void Init(HMODULE self) {
     if (!g_d3d) { Log("Direct3DCreate9 failed"); return; }
     if (!PatchVTable(g_d3d, VT_CreateDevice, reinterpret_cast<void*>(&HookedCreateDevice),
                      reinterpret_cast<void**>(&g_origCreateDevice))) { Log("failed to hook CreateDevice"); return; }
-    Log("Renewed120 ready (RefreshRateFix=%d ForceHz=%d Telemetry=%d)", g_fixRefresh, g_forceHz, g_telemetry);
+    if (!HookCall(SITE_EngineStart, reinterpret_cast<void*>(&HookedEngineStart), reinterpret_cast<void**>(&g_origEngineStart), EXPECT_EngineStart))
+        Log("RwEngineStart hook failed: the game's own Direct3D object is not checked before its device is made");
+    Log("Renewed120 v0.9 ready (RefreshRateFix=%d ForceHz=%d Telemetry=%d)", g_fixRefresh, g_forceHz, g_telemetry);
 }
 
 }  // namespace

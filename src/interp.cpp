@@ -35,7 +35,7 @@ struct Slot {
     uintptr_t ent = 0;
     uint8_t gen = 0;
     Pose prev{}, curr{};
-    Pose shown{};   // the blended pose last written: anything else found there was put by someone else
+    Pose shown{};   // the blended pose last written
 };
 
 constexpr int MaxPed = 512, MaxVeh = 512, MaxObj = 1024;
@@ -85,17 +85,19 @@ bool Teleported(const Pose& a, const Pose& b) {
 
 bool Same(const Pose& a, const Pose& b) { return std::memcmp(&a, &b, sizeof(Pose)) == 0; }
 
-// Another mod (CheatMenu teleport, trainers...) may move an entity between two ticks, from its own drawing hook.
-// The blend then wrote the old place back on the next frame, and the restore before the tick put back the tick's
-// pose: the teleport lasted one frame. A pose that is not the one we wrote (moved > 0.5 m or turned) is taken as
-// the new real state instead.
+// Another mod (CheatMenu teleport, trainers...) may move an entity between two ticks. A pose that is not the one we wrote
+// (moved > 0.5 m or turned) is taken as the new real state, otherwise the blend put the old place back.
 bool MovedByOther(const Pose& expected, const Pose& found) {
     const float d[3] = {found.p[0] - expected.p[0], found.p[1] - expected.p[1], found.p[2] - expected.p[2]};
     return Dot(d, d) > 0.25f || Dot(expected.a, found.a) < 0.95f || Dot(expected.u, found.u) < 0.95f;
 }
 
 // Entity / camera blend: linear, then re-orthonormalised (right-handed: right x up = at).
+bool BlendBone(const Pose& a, const Pose& b, float t, Pose& o);
 void Blend(const Pose& a, const Pose& b, float t, Pose& o) {
+    // Turning fast (more than 15 degrees in the step: a car rolling over, a thrown object): the straight blend below is
+    // late, then early, so the real rotation is used.
+    if ((Dot(a.u, b.u) < 0.966f || Dot(a.a, b.a) < 0.966f) && AxisLen(a.r) > 0.5f && AxisLen(b.r) > 0.5f && BlendBone(a, b, t, o)) return;
     for (int i = 0; i < 3; ++i) {
         o.p[i] = a.p[i] + (b.p[i] - a.p[i]) * t;
         o.u[i] = a.u[i] + (b.u[i] - a.u[i]) * t;
@@ -118,8 +120,7 @@ bool GetEntity(uintptr_t ent, EntPtrs& e) {
         if (!e.cmat || !rwObj) return false;
         e.frame = *reinterpret_cast<void**>(static_cast<uint8_t*>(rwObj) + 4);   // RwObject::parent
         if (!e.frame) return false;
-        // The entity's CMatrix is NOT attached to the frame: it is copied into the frame's own modelling matrix,
-        // exactly like CEntity::UpdateRW does.
+        // The CMatrix is copied into the frame's own modelling matrix, like CEntity::UpdateRW does.
         e.rwMat = static_cast<uint8_t*>(e.frame) + 0x10;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -157,8 +158,7 @@ bool IsCutsceneObject(uintptr_t ent) {
 }
 
 // An object that plays an animation (the basketball, animated props): a clump whose animation data is set up
-// (RpAnimBlendClumpIsInitialized, 0x4D6760). Its animation moves child frames of the clump once per tick, like the
-// parts of a cutscene object.
+// (RpAnimBlendClumpIsInitialized). It moves child frames of the clump once per tick.
 bool IsAnimatedClump(uintptr_t ent) {
     __try {
         void* clump = *reinterpret_cast<void**>(ent + OFF_EntRwObject);
@@ -190,7 +190,7 @@ bool CollectBones(void* root, void** frames, Pose* poses, int& n) {
 // Rotation as a quaternion (x, y, z, w) from three orthonormal axes (rows r, u, a of an RW matrix).
 struct Quat { float x, y, z, w; };
 void AxesToQuat(const float* r, const float* u, const float* a, Quat& q) {
-    // RW matrices are row vectors: m[i][j] with rows r, u, a. Standard conversion on the transpose.
+    // RW matrices are row vectors (rows r, u, a): standard conversion on the transpose.
     const float m00 = r[0], m01 = u[0], m02 = a[0], m10 = r[1], m11 = u[1], m12 = a[1], m20 = r[2], m21 = u[2], m22 = a[2];
     const float tr = m00 + m11 + m22;
     if (tr > 0.0f) {
@@ -207,6 +207,10 @@ void AxesToQuat(const float* r, const float* u, const float* a, Quat& q) {
         q = {(m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s};
     }
 }
+void UnitQuat(Quat& q) {
+    const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    q = {q.x / n, q.y / n, q.z / n, q.w / n};
+}
 void QuatToAxes(const Quat& q, float* r, float* u, float* a) {
     const float x = q.x, y = q.y, z = q.z, w = q.w;
     r[0] = 1 - 2 * (y * y + z * z); u[0] = 2 * (x * y - z * w);     a[0] = 2 * (x * z + y * w);
@@ -214,14 +218,12 @@ void QuatToAxes(const Quat& q, float* r, float* u, float* a) {
     r[2] = 2 * (x * z - y * w);     u[2] = 2 * (y * z + x * w);     a[2] = 1 - 2 * (x * x + y * y);
 }
 
-// Blend of two bone poses: rotation by quaternion slerp (doors, fast limbs), axis lengths (bones may be scaled) and
-// position linearly. Returns false when the rotation changed too much in one tick to tell its direction (> ~150
-// degrees, fast spinning wheels...) or the axes are degenerate: the caller then keeps the real pose.
+// Blend of two bone poses: the rotation by quaternion slerp (doors, fast limbs); the rest (position, scale, and the skew the
+// game gives the suspension arms of the Bandito and the Hotknife, 0x6ACADE) linearly. Returns false when the rotation
+// changed too much in one tick to tell its direction (> ~150 degrees) or can't be blended: the caller keeps the real pose.
 bool BlendBone(const Pose& a, const Pose& b, float t, Pose& o) {
     float la[3] = {AxisLen(a.r), AxisLen(a.u), AxisLen(a.a)}, lb[3] = {AxisLen(b.r), AxisLen(b.u), AxisLen(b.a)};
-    // a bone shrunk to nothing (the head of a ped shot in the head with a shotgun, for example): it can't be turned
-    // into a rotation, but it is invisible anyway. It takes its current state, only its place is blended, so the
-    // rest of the skeleton keeps blending (before, the whole body fell back to the 30 fps pose).
+    // a bone shrunk to nothing (a head shot off) has no rotation: it takes its current state, only its place is blended
     for (int i = 0; i < 3; ++i) if (la[i] < 1e-6f || lb[i] < 1e-6f) {
         o = b;
         for (int k = 0; k < 3; ++k) o.p[k] = a.p[k] + (b.p[k] - a.p[k]) * t;
@@ -238,9 +240,10 @@ bool BlendBone(const Pose& a, const Pose& b, float t, Pose& o) {
     if (ha != hb) return false;
     if (!ha) { for (int i = 0; i < 3; ++i) { aa[i] = -aa[i]; ba[i] = -ba[i]; } }
     Quat qa, qb; AxesToQuat(ar, au, aa, qa); AxesToQuat(br, bu, ba, qb);
+    UnitQuat(qa); UnitQuat(qb);                                         // a skewed matrix does not give a unit one
     float d = qa.x * qb.x + qa.y * qb.y + qa.z * qb.z + qa.w * qb.w;
     if (d < 0.0f) { qb = {-qb.x, -qb.y, -qb.z, -qb.w}; d = -d; }
-    if (d < 0.26f) return false;                                        // > ~150 degrees per tick
+    if (!(d >= 0.26f)) return false;                                        // > ~150 degrees per tick
     Quat q;
     if (d > 0.9995f) {
         q = {qa.x + (qb.x - qa.x) * t, qa.y + (qb.y - qa.y) * t, qa.z + (qb.z - qa.z) * t, qa.w + (qb.w - qa.w) * t};
@@ -249,13 +252,17 @@ bool BlendBone(const Pose& a, const Pose& b, float t, Pose& o) {
         const float wa = std::sin((1.0f - t) * th) / s, wb = std::sin(t * th) / s;
         q = {qa.x * wa + qb.x * wb, qa.y * wa + qb.y * wb, qa.z * wa + qb.z * wb, qa.w * wa + qb.w * wb};
     }
-    const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
-    q = {q.x / n, q.y / n, q.z / n, q.w / n};
-    QuatToAxes(q, o.r, o.u, o.a);
-    if (!ha) for (int i = 0; i < 3; ++i) o.a[i] = -o.a[i];
-    const float l0 = la[0] + (lb[0] - la[0]) * t, l1 = la[1] + (lb[1] - la[1]) * t, l2 = la[2] + (lb[2] - la[2]) * t;
+    UnitQuat(q);
+    // Each pose is its shape (its axes measured along those of its rotation) turned by its rotation. The shapes are
+    // blended and turned by the blended rotation: exact at both ends whatever the matrix.
+    float ra[3][3], rb[3][3], ro[3][3];
+    QuatToAxes(qa, ra[0], ra[1], ra[2]); QuatToAxes(qb, rb[0], rb[1], rb[2]); QuatToAxes(q, ro[0], ro[1], ro[2]);
+    const float *from[3] = {a.r, a.u, a.a}, *to[3] = {b.r, b.u, b.a};
+    float* out[3] = {o.r, o.u, o.a};
     for (int i = 0; i < 3; ++i) {
-        o.r[i] *= l0; o.u[i] *= l1; o.a[i] *= l2;
+        float s[3];
+        for (int k = 0; k < 3; ++k) { const float s0 = Dot(from[i], ra[k]); s[k] = s0 + (Dot(to[i], rb[k]) - s0) * t; }
+        for (int k = 0; k < 3; ++k) out[i][k] = s[0] * ro[0][k] + s[1] * ro[1][k] + s[2] * ro[2][k];
         o.p[i] = a.p[i] + (b.p[i] - a.p[i]) * t;
     }
     return true;
@@ -303,8 +310,8 @@ void RestoreBones(BoneSet& b) {
     b.applied = false;
 }
 
-// Tick frames capture the parts after PreRender (which rewrites some of them from the simulated state), every frame
-// shows them blended, the tick frame included (it shows the start of the new interval, not the new pose).
+// Tick frames capture the parts after PreRender (which rewrites some of them from the simulated state); every frame shows
+// them blended, the tick frame included.
 void StepBones(BoneSet& b, void* root, bool tickFrame, bool fresh, float alpha) {
     if (tickFrame) { b.applied = false; SnapBones(b, root, fresh); }
     if (b.moved) { ApplyBones(b, alpha); UpdateFrame(root); }
@@ -323,6 +330,21 @@ bool GetPool(uintptr_t poolAddr, PoolView& v) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// The steps of an escalator (CEscalator::Update: objects of type 5, CObject +0x13C) move up by one step, then all jump
+// back by one, each taking the place of the next: blended, that was a move backwards. The step comes from one tick's
+// move behind its new place instead.
+constexpr uintptr_t OFF_ObjType = 0x13C;
+bool EscalatorWrap(const Slot& s, const Pose& now, Pose& from) {
+    __try { if (*reinterpret_cast<const uint8_t*>(s.ent + OFF_ObjType) != 5) return false; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    const float d[3] = {now.p[0] - s.curr.p[0], now.p[1] - s.curr.p[1], now.p[2] - s.curr.p[2]};
+    const float m[3] = {s.curr.p[0] - s.prev.p[0], s.curr.p[1] - s.prev.p[1], s.curr.p[2] - s.prev.p[2]};
+    const float moved = Dot(m, m);
+    if (moved < 1e-6f || Dot(d, d) < 9.0f * moved || Dot(d, m) >= 0.0f) return false;   // not a jump backwards
+    from = now;
+    for (int k = 0; k < 3; ++k) from.p[k] -= m[k];
+    return true;
+}
+
 void SnapshotPool(uintptr_t poolAddr, uintptr_t stride, Slot* slots, int maxSlots) {
     PoolView v{};
     if (!GetPool(poolAddr, v)) { for (int i = 0; i < maxSlots; ++i) slots[i].valid = false; return; }
@@ -338,7 +360,9 @@ void SnapshotPool(uintptr_t poolAddr, uintptr_t stride, Slot* slots, int maxSlot
         Pose now{};
         if (!ReadEntityPose(ent, now)) { s.valid = false; continue; }
         const bool fresh = !s.valid || s.ent != ent || s.gen != flag;   // new entity: nothing to blend from
-        s.prev = fresh ? now : s.curr;
+        Pose from;
+        if (!fresh && poolAddr == ADDR_ObjPool && EscalatorWrap(s, now, from)) s.prev = from;
+        else s.prev = fresh ? now : s.curr;
         s.curr = now;
         if (Teleported(s.prev, s.curr)) s.prev = s.curr;      // teleport / camera cut: snap
         s.ent = ent; s.gen = flag; s.valid = true;
@@ -377,8 +401,8 @@ void RestorePool(Slot* slots, int maxSlots) {
 }
 
 // ---- skeletons: RpHAnim hierarchy matrices ---------------------------------------------------
-// The bones of skinned models are not RwFrames: their pose lives in the hierarchy's pMatrixArray (numNodes x
-// RwMatrix, world space), recomputed from the animation every time the game updates the hierarchy.
+// The bones of skinned models are not RwFrames: their pose is in the hierarchy's pMatrixArray (numNodes x RwMatrix, world
+// space), recomputed every time the game updates the hierarchy.
 constexpr int MaxHier = 64;
 struct HierSet {
     bool valid = false, moved = false, applied = false;
@@ -392,8 +416,7 @@ HierSet g_pedHier[MaxPed];
 bool GetHier(uintptr_t ent, void*& hier, uint8_t*& mats, int& n) {
     __try {
         void* clump = *reinterpret_cast<void**>(ent + OFF_EntRwObject);
-        // Only a clump has a skeleton. Most objects are a single atomic: the lookup then walked random memory and
-        // could hand back a "hierarchy" the blend wrote into (heap corruption, crash after loading a save).
+        // only a clump has a skeleton: on a single atomic the lookup walks random memory
         if (!clump || *static_cast<const uint8_t*>(clump) != 2) return false;   // RwObject::type, rpCLUMP = 2
         hier = reinterpret_cast<void*(__cdecl*)(void*)>(ADDR_GetAnimHierarchyFromSkinClump)(clump);
         if (!hier) return false;
@@ -431,9 +454,8 @@ void PoseToWorld(const Pose& M, const Pose& l, Pose& w) {
     for (int i = 0; i < 3; ++i) w.p[i] += M.p[i];
 }
 
-// The ped frame as it was right before CRenderer::PreRender. PreRender shifts the frame of some peds (lying/dead
-// ones) a bit more on every call, and only the next tick puts it back: on render-only frames the body slid and
-// snapped back each tick (vibration). The skeleton is anchored to this pose instead, and the frame is put back.
+// The ped frame as it was right before CRenderer::PreRender, which shifts the frame of some peds (lying / dead ones) a bit
+// more on every call. The skeleton is anchored to this pose and the frame is put back.
 Pose g_pedPre[MaxPed];
 bool g_pedPreOk[MaxPed];
 bool PedAnchor(int i, uintptr_t ent, Pose& M) {
@@ -476,8 +498,7 @@ void HierStep(Slot& s, HierSet& h, int pedIdx, bool tickFrame, float alpha) {
     Pose out[MaxHier], M;
     if (!anchor(M)) return;
     if (!tickFrame && pedIdx >= 0) ResetPedFrame(pedIdx);
-    // one bone that can't be blended (turned too much this tick) would jump alone and stretch the skin:
-    // then the whole skeleton shows the real pose
+    // one bone that can't be blended would jump alone and stretch the skin: the whole skeleton then shows the real pose
     bool all = true;
     for (int k = 0; k < n && all; ++k) {
         Pose b;
@@ -491,8 +512,7 @@ void HierStep(Slot& s, HierSet& h, int pedIdx, bool tickFrame, float alpha) {
 void RestoreHier(HierSet& h, const Slot& s) {
     if (!h.applied) return;
     Pose M, out[MaxHier];
-    // the skeleton may have been rebuilt or freed since it was blended (clothes change, loading a save): only write
-    // into the very same one
+    // only into the very same skeleton: it may have been rebuilt or freed since (clothes change, loading a save)
     void* hier = nullptr; uint8_t* mats = nullptr; int n = 0;
     const bool same = s.valid && GetHier(s.ent, hier, mats, n) && hier == h.hier && mats == h.mats && n == h.n;
     if (same && EntityMatrix(s.ent, M)) {
@@ -513,9 +533,8 @@ void UpdatePedHierarchies(bool tickFrame, float alpha) {
 }
 
 // ---- cutscenes ---------------------------------------------------------------------------------
-// Objects with a skeleton (cutscene characters) and objects without one that are animated (cutscene props, and any
-// object playing an animation in the game, such as the basketball: the animation moves child frames of the clump):
-// a few of them, found again on each tick.
+// Objects with a skeleton (cutscene characters) and animated ones without (cutscene props, the basketball...): a few of
+// them, found again on each tick.
 constexpr int MaxCs = 48;
 struct CsEntry { bool used; int slot; uintptr_t ent; bool skinned; HierSet h; BoneSet b; };   // all zero at start: kept out of the .asi file
 CsEntry g_cs[MaxCs];
@@ -590,8 +609,8 @@ void RestoreCutscene() {
 }
 
 // ---- vehicle parts ---------------------------------------------------------------------------
-// Wheels, doors, forks... are child frames that the vehicles' PreRender rewrites on every frame from the last
-// simulated state, so they are handled after PreRender like the skeletons.
+// Wheels, doors, forks... are child frames that PreRender rewrites on every frame from the last simulated state: handled
+// after it, like the skeletons.
 uintptr_t g_vehPartsEnt[MaxVeh];
 void UpdateVehicleParts(bool tickFrame, float alpha) {
     for (int i = 0; i < MaxVeh; ++i) {
@@ -618,23 +637,22 @@ uint8_t* CameraFrame() {
 float g_camStep = 0.0f, g_camPrevU[3] = {0, 0, 0};
 
 // ---- physics guard around CRenderer::PreRender on render-only frames ----------------------------
-// PreRender mutates vehicle and ped members (suspension, wheel state...) on every call; on render-only frames that
-// would run it several times per simulated tick and change the physics (wobbling rear axle, no grip on sand).
-// The raw objects are saved before and their plain data put back at the end of the frame.
-
-// Roll back only plain data (floats, small ints). Pointer-like values (lists, sub-objects that the game may have
-// created or freed in the meantime) are left alone: rolling those back crashes the game later.
+// PreRender changes vehicle and ped members (suspension, wheel state...) on every call: called several times per tick, it
+// changed the physics. The raw objects are saved before and their plain data put back at the end of the frame.
+// Pointers (lists, sub-objects created or freed in the meantime) are left alone: putting those back crashes the game.
 bool LooksLikePointer(uint32_t v) { return v >= 0x10000u && v < 0x3A000000u; }
 
-// That test only knows pointers below 0x3A000000 (above, the same bits are ordinary floats). Once the game uses more
-// than ~930 MB of address space (DXVK, limit adjusters, big streaming memory) real pointers are above it and would be
-// rolled back like numbers. So the fields that hold pointers are learned, per class (vtable): a field whose non-zero
-// values always had the shape of an address (4-byte aligned, inside the user address space, not a "round" float such
-// as 1.0 = 0x3F800000) over a few thousand looks is a pointer field and is never rolled back. One value of another
-// shape (a negative or unaligned float, a small int, -1) marks it as plain data for good.
+// Above 0x3A000000 (reached with DXVK, limit adjusters...) the bits of a pointer are also those of an ordinary float. So
+// the pointer fields are learned per class (vtable): a field whose non-zero values always had the shape of an address over
+// a few thousand looks is one; a single value of another shape marks it as plain data for good.
 constexpr int MaxFields = STRIDE_Veh / 4, MaxClasses = 24;
 constexpr uint16_t PtrFieldLooks = 2000;
-struct FieldTypes { uintptr_t vt; uint16_t ptrLooks[MaxFields]; bool data[MaxFields]; };
+// The other way round, a very small number (a speed, a lean) has the bits of a low address. A field seen several times with
+// the bits of an ordinary number that no address can have (not a multiple of 4, between 0.0001 and 8 million) holds
+// numbers: always put back.
+constexpr uint8_t NumberLooks = 8;
+bool NumberShaped(uint32_t v) { const uint32_t m = v & 0x7FFFFFFFu; return (v & 3u) != 0 && m >= 0x38D1B717u && m < 0x4B000000u; }
+struct FieldTypes { uintptr_t vt; uint16_t ptrLooks[MaxFields]; bool data[MaxFields]; uint8_t numLooks[MaxFields]; };
 FieldTypes g_fieldTypes[MaxClasses];   // all zero at start
 FieldTypes* TypesFor(uintptr_t vt, bool add) {
     if (!vt) return nullptr;
@@ -651,6 +669,7 @@ void LearnFields(const uint8_t* saved, size_t size) {
     if (!t) return;
     for (size_t i = 1; i < size / 4 && i < size_t(MaxFields); ++i) {
         const uint32_t v = s[i];
+        if (t->numLooks[i] < NumberLooks && NumberShaped(v)) ++t->numLooks[i];
         if (!v || t->data[i]) continue;
         if (!AddressShaped(v)) t->data[i] = true;
         else if (t->ptrLooks[i] < PtrFieldLooks) ++t->ptrLooks[i];
@@ -662,7 +681,9 @@ void RestoreScalars(void* dst, const uint8_t* saved, size_t size) {
     const FieldTypes* t = TypesFor(s[0], false);
     for (size_t i = 0; i < size / 4; ++i) {
         const uint32_t now = d[i], old = s[i];
-        if (now == old || LooksLikePointer(now) || LooksLikePointer(old)) continue;
+        if (now == old) continue;
+        if (t && i < size_t(MaxFields) && t->numLooks[i] >= NumberLooks) { d[i] = old; continue; }   // a field of numbers
+        if (LooksLikePointer(now) || LooksLikePointer(old)) continue;
         if (t && i < size_t(MaxFields) && !t->data[i] && t->ptrLooks[i] >= PtrFieldLooks) continue;   // a learned pointer field
         d[i] = old;
     }
@@ -672,7 +693,7 @@ uint8_t g_vehSave[MaxVeh][STRIDE_Veh];
 bool g_vehSaved[MaxVeh];
 uint8_t g_pedSave[MaxPed][STRIDE_Ped];
 bool g_pedSaved[MaxPed];
-// The entity's CMatrix is a separate object (not inside the entity struct): PreRender can move it too (lying peds).
+// The entity's CMatrix is a separate object: PreRender can move it too (lying peds).
 uint8_t g_pedMat[MaxPed][0x40], g_vehMat[MaxVeh][0x40];
 uint8_t* g_pedMatPtr[MaxPed];
 uint8_t* g_vehMatPtr[MaxVeh];
@@ -738,10 +759,8 @@ double NowUs() {
 bool PoolOverflow() { return g_poolOverflow; }
 void ForgetCamera() { g_cam.valid = g_cam.applied = false; }
 
-// The camera run on every frame turns the player to where it aims (CameraEveryFrame). Running while aiming, that is
-// far from the heading of the simulation (he runs one way, aims another): the blend took it for another mod moving
-// him (MovedByOther) and left him where he was until the next tick (30 Hz while running and aiming). The pose the
-// camera leaves is noted as the one shown.
+// The camera run on every frame turns the player to where it aims, far from the heading of the simulation when he runs one
+// way and aims another: that pose is noted as the one shown, or MovedByOther would take it for another mod's.
 void NoteShownByCamera(uintptr_t ent) {
     for (auto& s : g_ped) {
         if (!s.valid || s.ent != ent) continue;
@@ -760,43 +779,58 @@ bool RealPosition(uintptr_t ped, float* pos) {
     return false;
 }
 
-// The aiming camera (CCam::Process_AimWeapon, 0x521500) follows a bone of the player (GetBonePosition, spine 3, at
-// 0x521EDC). Run on every drawn frame (CameraEveryFrame) it reads the skeleton as the previous frame showed it, except
-// on the frame of a tick, where the game has just posed it one tick ahead: the view stepped sideways by a few
-// millimetres 30 times a second (a fast left-right shake while aiming). The skeleton shown on the last frame before
-// the tick is kept, and the camera of the tick frame reads that one too.
-uint8_t g_shownSkel[MaxHier * 0x40];
-void* g_shownHier = nullptr; uint8_t* g_shownMats = nullptr; int g_shownN = 0;
-uint32_t g_shownFlags = 0; bool g_shownSwapped = false;
-void KeepShownPlayerSkeleton() {
-    g_shownHier = nullptr; g_shownSwapped = false;
-    const uintptr_t ped = *reinterpret_cast<const uintptr_t*>(0xB7CD98);   // CWorld::Players[0].m_pPed
-    void* h = nullptr; uint8_t* m = nullptr; int n = 0;
-    if (!ped || !GetHier(ped, h, m, n)) return;
-    __try { std::memcpy(g_shownSkel, m, n * 0x40); g_shownHier = h; g_shownMats = m; g_shownN = n; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { g_shownHier = nullptr; }
+// The aiming camera poses the player's skeleton again and, with a locked target, points at a bone of that ped (player
+// +0x71C). On the frame of a tick the game has just posed them one tick ahead: the view shook. The skeletons shown on the
+// last frame before the tick are kept, and the camera of the tick frame reads those.
+struct ShownSkel {
+    uint8_t kept[MaxHier * 0x40];
+    void* hier; uint8_t* mats; int n;
+    uintptr_t ped; uint32_t flags; bool in;
+};
+ShownSkel g_shownSkel[2];   // the player, the ped he is locked on
+uintptr_t ShownPed(int i) {
+    const uintptr_t player = *reinterpret_cast<const uintptr_t*>(0xB7CD98);   // CWorld::Players[0].m_pPed
+    if (!player || i == 0) return player;
+    const uintptr_t target = *reinterpret_cast<const uintptr_t*>(player + 0x71C);
+    return target && (*reinterpret_cast<const uint8_t*>(target + 0x36) & 7) == 3 ? target : 0;   // peds only
 }
-bool SwapShownPlayerSkeleton() {
-    if (!g_shownHier) return false;
-    const uintptr_t ped = *reinterpret_cast<const uintptr_t*>(0xB7CD98);
-    void* h = nullptr; uint8_t* m = nullptr; int n = 0;
-    if (!ped || !GetHier(ped, h, m, n) || h != g_shownHier || m != g_shownMats || n != g_shownN) { g_shownHier = nullptr; return false; }
-    // CPed::GetBonePosition, as the camera calls it, poses the skeleton again from the animation (UpdateRpHAnim,
-    // 0x532B20) when the ped's "posed this frame" flag (0x400 of +0x474) is clear, as it is right after a tick: that
-    // overwrote the skeleton put here. The flag is raised while it is swapped in, and put back with it.
-    uint32_t& flags = *reinterpret_cast<uint32_t*>(ped + 0x474);
-    if (!g_shownSwapped) { g_shownFlags = flags; flags |= 0x400u; }
-    else flags = g_shownFlags;
-    g_shownSwapped = !g_shownSwapped;
+void KeepShownSkeletons() {
+    for (int i = 0; i < 2; ++i) {
+        ShownSkel& s = g_shownSkel[i];
+        s.hier = nullptr; s.in = false;
+        __try {
+            const uintptr_t ped = ShownPed(i);
+            void* h = nullptr; uint8_t* m = nullptr; int n = 0;
+            if (!ped || !GetHier(ped, h, m, n)) continue;
+            std::memcpy(s.kept, m, n * 0x40);
+            s.hier = h; s.mats = m; s.n = n;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { s.hier = nullptr; }
+    }
+}
+bool SwapSkeleton(ShownSkel& s, uintptr_t ped) {
     __try {
+        void* h = nullptr; uint8_t* m = nullptr; int n = 0;
+        if (!ped || !GetHier(ped, h, m, n) || h != s.hier || m != s.mats || n != s.n) { s.hier = nullptr; return false; }
+        // CPed::GetBonePosition poses the skeleton again when the ped's "posed this frame" flag (0x400 of +0x474) is
+        // clear, as it is right after a tick: the flag is raised while the kept skeleton is in, and put back with it.
+        uint32_t& flags = *reinterpret_cast<uint32_t*>(ped + 0x474);
+        if (!s.in) { s.flags = flags; flags |= 0x400u; }
+        else flags = s.flags;
+        s.in = !s.in; s.ped = ped;
         uint8_t tmp[0x40];
         for (int i = 0; i < n; ++i) {
             std::memcpy(tmp, m + i * 0x40, 0x40);
-            std::memcpy(m + i * 0x40, g_shownSkel + i * 0x40, 0x40);
-            std::memcpy(g_shownSkel + i * 0x40, tmp, 0x40);
+            std::memcpy(m + i * 0x40, s.kept + i * 0x40, 0x40);
+            std::memcpy(s.kept + i * 0x40, tmp, 0x40);
         }
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { g_shownHier = nullptr; return false; }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { s.hier = nullptr; return false; }
+}
+void ShowKeptSkeletons(bool on) {
+    for (int i = 0; i < 2; ++i) {
+        ShownSkel& s = g_shownSkel[i];
+        if (on ? s.hier && !s.in : s.hier && s.in) SwapSkeleton(s, on ? ShownPed(i) : s.ped);   // out: the one put in
+    }
 }
 void SetVehicleParts(bool on) { g_vehParts = on; }
 bool VehicleParts() { return g_vehParts; }
@@ -805,10 +839,8 @@ bool PedSkeleton() { return g_pedSkeleton; }
 void SetCutsceneSkeleton(bool on) { g_csSkeleton = on; }
 bool CutsceneSkeleton() { return g_csSkeleton; }
 
-// The game can delete entities outside the simulation tick: starting a new game or loading a save rebuilds the
-// whole world from the menu. A slot whose entity is gone must be forgotten before anything is written back: its
-// matrix, skeleton and part frames are freed memory (writing there corrupted the heap and crashed), and a new entity
-// in the same slot must not get the old one's pose (the player stayed where the previous game left them).
+// The game can delete entities outside the tick (new game, save loaded). A slot whose entity is gone is forgotten before
+// anything is written back: its matrix, skeleton and part frames are freed memory.
 void DropDeadPool(uintptr_t poolAddr, uintptr_t stride, Slot* slots, int maxSlots, HierSet* hier, BoneSet* bones) {
     PoolView v{};
     const bool ok = GetPool(poolAddr, v);
@@ -857,8 +889,8 @@ void ApplyHierarchies(bool tickFrame, float alpha) {
     for (int i = 0; i < MaxPed; ++i) g_pedPreOk[i] = false;
 }
 
-// The ped frames as they are right before PreRender (see g_pedPre). On render-only frames a frame that a previous
-// PreRender moved is put back first, so it does not drift further.
+// The ped frames right before PreRender (see g_pedPre). On render-only frames a frame that a previous PreRender moved is
+// put back first, so it does not drift further.
 void CapturePedFrames(bool tickFrame) {
     DropDead();
     for (int i = 0; i < MaxPed; ++i) {
@@ -875,13 +907,13 @@ void ApplyCamera(bool tickFrame, float alpha) {
     __try {
         if ((tickFrame && g_camNeedCapture) || !g_cam.valid) {
             g_camNeedCapture = false;
-            Pose now{}; ReadPose(f + 0x10, now);   // modelling matrix: what the game writes (the LTM at +0x50 is a lazily synced cache)
+            Pose now{}; ReadPose(f + 0x10, now);   // modelling matrix: what the game writes
             if (!g_cam.valid) g_cam.prev = g_cam.curr = now;
             else {
                 g_cam.prev = g_cam.curr; g_cam.curr = now;
                 const float d[3] = {now.p[0] - g_cam.prev.p[0], now.p[1] - g_cam.prev.p[1], now.p[2] - g_cam.prev.p[2]};
                 const float step = AxisLen(d);
-                // cutscene shots: a cut can be only a few metres; a jump much bigger than the last step or a sharp turn
+                // cutscene shots: a cut can be only a few metres
                 const float la = AxisLen(now.u), lb = AxisLen(g_camPrevU);
                 const bool turned = la > 1e-6f && lb > 1e-6f && Dot(now.u, g_camPrevU) / (la * lb) < 0.87f;   // > ~30 deg
                 const bool cut = CutsceneRunning() && ((step > 1.0f && step > 4.0f * g_camStep + 0.25f) || turned);
@@ -904,9 +936,8 @@ void RestorePeds() { RestoreAll<STRIDE_Ped>(g_ped, MaxPed, g_pedSave, g_pedSaved
 void SaveVehicles() { SaveAll<STRIDE_Veh>(g_veh, MaxVeh, g_vehSave, g_vehSaved, g_vehMat, g_vehMatPtr); }
 void RestoreVehicles() { RestoreAll<STRIDE_Veh>(g_veh, MaxVeh, g_vehSave, g_vehSaved, g_vehMat, g_vehMatPtr); }
 
-// Loading a save (or starting a new game) from the menu frees and rebuilds every entity, skeleton and part frame,
-// and the pools come back from the save with the same slot markers: nothing kept from before can be trusted. While
-// the menu is open the world is not simulated nor blended, so all blend state is simply forgotten.
+// Loading a save (or a new game) from the menu frees and rebuilds every entity, and the pools come back with the same slot
+// markers. Nothing is simulated nor blended while the menu is open: all blend state is forgotten.
 void Reset() {
     for (int i = 0; i < MaxPed; ++i) { g_ped[i].valid = g_ped[i].applied = false; g_pedHier[i].valid = g_pedHier[i].applied = false; g_pedSaved[i] = false; g_pedPreOk[i] = false; }
     for (int i = 0; i < MaxVeh; ++i) { g_veh[i].valid = g_veh[i].applied = false; g_vehBones[i].n = 0; g_vehBones[i].moved = g_vehBones[i].applied = false; g_vehSaved[i] = false; g_vehPartsEnt[i] = 0; }

@@ -15,7 +15,7 @@ frame rate (as high as your monitor) without breaking the game.
 - uses the monitor's refresh rate instead of the fixed 60 Hz (`RefreshRateFix`, `ForceHz`)
 - borderless windowed fullscreen, no mode switch or black flash (`WindowMode`)
 - starts at the resolution of your desktop; a resolution picked in the game's menu is kept (`DesktopResolution`)
-- the game's own 30 fps frame limiter is turned off (`NoFrameLimiter`)
+- the game's own 30 fps frame limiter and its 14 ms wait per frame (~71 fps at most) are turned off (`NoFrameLimiter`)
 - precise frame cap: automatic (monitor refresh rate), a fixed value or no cap (`FpsCap`)
 
 **Simulation / rendering split**
@@ -37,8 +37,13 @@ frame rate (as high as your monitor) without breaking the game.
 - moving fog drifts at the game's speed whatever the frame rate (`SmoothFog`)
 - also smooth on every frame: camera zoom, mirrors, the sky, birds, helicopter searchlights, broken glass, fire truck water jets, props held by peds
 - sparks, wheel dust and debris come out as a steady stream that follows the car, not as one burst per simulation step; spark streaks no longer stretch when the camera turns (`SmoothSparks`)
+- rain, heat haze, the fade-in of loaded models, water cannon spray, lens flares, plane trails and the lock-on triangles run at the game's speed whatever the frame rate (`EffectTiming`)
 - the sun and the shadows it casts move smoothly as the time of day passes (`SmoothSun`)
 - map models and LODs loaded from disk as fast as in the original game (`StreamEveryFrame`)
+
+**Extras**
+- the broken street lamps, mostly in Las Venturas, can stay lit instead of flickering like in the original game
+  (`SteadyStreetLamps`, off by default)
 
 **Performance**
 - sounds updated once per simulation step like the original game, on the frame after the step, instead of on every drawn frame: 1-2 ms saved per frame in dense traffic (`AudioAtLogicRate`)

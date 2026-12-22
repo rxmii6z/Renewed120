@@ -1,5 +1,74 @@
 # Changelog
 
+## v0.9
+
+A big fix release: effects, camera and menus that still ran at the wrong speed at high frame rates, the game's speed
+below 60 fps, and startup problems with other mods.
+
+Thanks to **Flatroon1**, who published a community version of 0.83 with a long list of problems. Each one was checked in
+the game's code; those that were real here are fixed below, with separate code.
+
+### Fixed
+
+#### Game speed
+- **Below 60 fps the game ran too fast or too slow**: up to 17% too fast between 33 and 55 fps, up to 27% too slow
+  between 21 and 30 fps. Each step now lasts the time that really passed, and at 30 fps or less every drawn frame is a
+  step, like in the original game.
+
+#### Camera and aiming
+- **Sniper scope and photo camera**: zooming with the mouse wheel was slow. It zooms like in the original game again.
+- **Lock-on aiming with a controller**: the triangles around the target turned too fast (6 times at 180 fps), and the
+  camera shook slightly while walking around the target.
+- **Camera behind vehicles**: without a frame cap (over 1000 fps) it followed the car late in turns.
+- **Idle view and return behind the player**: the delays were a little off at high frame rates.
+
+#### Effects
+- **Rain** fell and faded too fast (4 times at 120 fps).
+- **Models that just loaded** appeared too suddenly (4 times too fast at 120 fps): they fade in over half a second again.
+- **Heat haze** stopped rising and shimmered too fast.
+- **Water cannons** (fire truck, SWAT tank) made more spray at higher frame rates.
+- **Lens flares** flickered too fast.
+- **Escalators**: the steps moved backwards for a moment twice a second.
+- **Jetpack nozzles** and the **end of the planes' wingtip trails** still moved at 30 fps.
+- **Things turning very fast** (a car rolling over, thrown objects) did not turn evenly.
+- **Bandito and Hotknife**: the suspension arms jumped at random, even with the car standing still, and had the wrong shape
+  while driving.
+- **Cars and people** could shake slightly in rare cases.
+
+#### HUD and menus
+- **Zone and vehicle names, help boxes and messages** stayed on screen too long (15% at 144 fps).
+- **Pause menu map**: moving and zooming with the keys or the stick now has the same speed at any frame rate.
+- **Menu sliders** (brightness, volumes...) ran to the end at once when held with the mouse.
+- **Intro pictures** faded too fast (3 times on a 180 Hz screen).
+
+#### World
+- **People near a low helicopter** were alerted on every drawn frame instead of once per step, which filled a small list
+  shared with gunshots and explosions.
+- **Models** were still loaded between two steps while the game was paused.
+
+#### Startup, window and settings
+- **Stuck at about 71 fps without SilentPatch**, whatever `FpsCap` said: the game waits 14 ms on each frame. That wait is
+  removed (`NoFrameLimiter=1`, the default).
+- **Borderless window and refresh rate fix not applied** on some systems, the game starting in exclusive fullscreen.
+- **Another mod's early Direct3D device** could be taken for the game's: wrong window made visible, frame cap on the
+  wrong device.
+- **Borderless window** was restyled while minimized.
+- **`WaterFix=0`** made the sky, the screen effects and the HUD texts run too fast, and the fog patches at the wrong
+  speed.
+- **Developer menu**: the logic rate could be turned on there although it had failed at startup, and saving then wrote
+  `LogicHz=0`.
+
+### Added
+- **`SteadyStreetLamps`** (off by default): stops the broken street lamps from flickering, mostly in Las Venturas. The
+  original game does it too, at any frame rate.
+- **`EffectTiming`** (on by default): rain, heat haze, model fade-in, water cannon spray, lock-on triangles, lens flares
+  and wingtip trails at the game's speed. Set it to 0 if another mod already changes them.
+- The version number is in the log and in the file's properties, for easier bug reports.
+
+### Changed
+- **Clearer `Renewed120.ini`**: main settings first, simple explanations, the rest grouped by problem. The names of the
+  settings are the same: an older ini still works.
+
 ## v0.83
 
 Fixes from a review of the whole mod, toward a stable version.

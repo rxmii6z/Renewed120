@@ -45,6 +45,6 @@ void Reset();
 void ForgetCamera();
 void NoteShownByCamera(uintptr_t ent);   // the camera turned this ped: not another mod
 bool RealPosition(uintptr_t ped, float* pos);   // where the last tick left this ped (not the blended place shown)
-void KeepShownPlayerSkeleton();   // before the tick: the player's skeleton as last shown
-bool SwapShownPlayerSkeleton();   // swap it in / out (call twice)
+void KeepShownSkeletons();   // before the tick: the skeletons of the player and of his locked target as last shown
+void ShowKeptSkeletons(bool on);   // put them in / out, around the camera of the tick frame
 }
