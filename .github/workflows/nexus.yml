@@ -54,10 +54,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # the section "## <tag>" of CHANGELOG.md, without its title, markdown marks removed (Nexus shows plain text)
-          notes=$(awk -v tag="$TAG" '
+          # the section "## <tag>" of CHANGELOG.md, without its title, as plain text. Nexus makes a bullet of every line:
+          # wrapped lines are joined back, one line per change, and the headings stand out
+          notes=$(tr -d '\r' < CHANGELOG.md | awk -v tag="$TAG" '
+            function flush() { if (line != "") print line; line = "" }
             /^## / { if (on) exit; on = ($2 == tag); next }
-            on' CHANGELOG.md | sed -e 's/\*\*//g' -e 's/`//g' -e 's/^#### //' -e 's/^### //')
+            !on { next }
+            /^[ \t]*$/ { flush(); next }
+            /^#+ / { flush(); sub(/^#+ /, ""); print "=== " toupper($0) " ==="; next }
+            /^- / { flush(); line = substr($0, 3); next }
+            { sub(/^[ \t]+/, ""); line = (line == "" ? $0 : line " " $0) }
+            END { flush() }' | sed -e 's/\*\*//g' -e 's/`//g')
           if [ -z "$(echo "$notes" | tr -d '[:space:]')" ]; then echo "no section $TAG in CHANGELOG.md"; exit 1; fi
           # a GitHub pre-release sent by hand: said first, with the experimental options of the version
           if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = "true" ]; then
