@@ -115,8 +115,8 @@ Small things that still moved 30 times per second, many of them from **Flatroon1
 - **Faint flicker of the whole picture, the sky and the shadows**, at some hours and in some weathers, best seen at night: a
   rounding error of the original game.
 - **Mission markers and arrows**: one shown alone could fade faster and faster with the frame rate.
-- **Water cannons** (fire truck, SWAT tank): the splash where the jet hits something almost disappeared at very high
-  frame rates.
+- **Water cannons** (fire truck, SWAT tank): the far end of the jet moved in jerks and went back and forth where it hit
+  something, and the splash there almost disappeared at very high frame rates.
 - **Leaving a building**: the grass around is there at once.
 - **Scenery** ahead is asked for as the camera moves, on every frame, as in the original game: before, only once per step.
 

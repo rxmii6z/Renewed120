@@ -1790,7 +1790,8 @@ void __cdecl HookedGlass2() { RenderGlass(g_origGlass2); }
 //   - each point is put at the blend; the newest one follows the nozzle, the oldest slides onto the next one;
 //   - the camera matrix is blended (the first ribbon faces it);
 //   - the width and fade of a segment use its place along the jet plus alpha (cave);
-//   - the random directions of the two other ribbons are picked once per tick (rand hook);
+//   - the random directions of the two other ribbons are picked once per tick and blended (rand hook);
+//   - the segment that hits something stops at the hit (line hook): the end went back and forth by a whole segment;
 //   - segments up to 10 m are drawn instead of 5 m, a length they reach on a moving truck.
 constexpr uintptr_t SITE_Cannons1 = 0x53DE26, SITE_Cannons2 = 0x53E1A5, EXPECT_Cannons = 0x729B30, ADDR_Cannons = 0xC80740;
 constexpr int NumCannons = 3, CannonStride = 0x3CC, CannonPoints = 32;
@@ -1848,7 +1849,7 @@ constexpr uintptr_t EXPECT_Rand = 0x821B1E;
 using RandFn = int(__cdecl*)();
 RandFn g_origCannonRand[6] = {};   // one per call site
 bool g_cannonRandOn = false;
-int g_cannonRand[NumCannons][6];
+int g_cannonRand[NumCannons][6], g_cannonRandPrev[NumCannons][6];
 unsigned g_cannonRandSeed = 0x2545F491u;
 int CannonRandNext() {
     g_cannonRandSeed = g_cannonRandSeed * 214013u + 2531011u;
@@ -1859,7 +1860,8 @@ template <int K> int __cdecl HookedCannonRand() {   // K: which of the six calls
     const uintptr_t frame = reinterpret_cast<uintptr_t>(_AddressOfReturnAddress()) + 4;
     const int c = int((*reinterpret_cast<const uintptr_t*>(frame + 0x30) - ADDR_Cannons) / CannonStride);
     if (c < 0 || c >= NumCannons) return g_origCannonRand[K]();
-    return g_cannonRand[c][K];
+    const int prev = g_cannonRandPrev[c][K];
+    return prev + int(float(g_cannonRand[c][K] - prev) * g_cannonSegOff);
 }
 bool HookCannonRand() {
     void* const hooks[6] = {reinterpret_cast<void*>(&HookedCannonRand<0>), reinterpret_cast<void*>(&HookedCannonRand<1>),
@@ -1868,6 +1870,27 @@ bool HookCannonRand() {
     for (int k = 0; k < 6; ++k)
         if (!HookCall(SITE_CannonRand[k], hooks[k], reinterpret_cast<void**>(&g_origCannonRand[k]), EXPECT_Rand))
             return false;
+    return true;
+}
+
+// The line test of a segment: the jet stops at the first segment that hits. The game tests from the far end to the near
+// one: a far end inside a vehicle was not seen, and the jet ran on to the next segment. Tested from the near end, 5 cm
+// further than the segment, so that a surface at the join of two segments is not missed.
+constexpr uintptr_t SITE_CannonLine = 0x72931A, EXPECT_CannonLine = 0x56BA00, ADDR_CannonVerts = 0xC80550;
+using LineOfSightFn = bool(__cdecl*)(const float*, const float*, float*, void**, int, int, int, int, int, int, int, int);
+LineOfSightFn g_origCannonLine = nullptr;
+bool __cdecl HookedCannonLine(const float* far_, const float* near_, float* hit, void** entity, int a, int b, int c, int d, int e, int f, int g, int h) {
+    if (!g_cannonRandOn) return g_origCannonLine(far_, near_, hit, entity, a, b, c, d, e, f, g, h);
+    const float dir[3] = {far_[0] - near_[0], far_[1] - near_[1], far_[2] - near_[2]};
+    const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    const float more = len > 0.01f ? 0.05f / len : 0.0f;
+    const float to[3] = {far_[0] + dir[0] * more, far_[1] + dir[1] * more, far_[2] + dir[2] * more};
+    if (!g_origCannonLine(near_, to, hit, entity, a, b, c, d, e, f, g, h)) return false;
+    for (int ribbon = 0; ribbon < 3; ++ribbon)
+        for (int v = 2; v < 4; ++v) {   // four vertices of 0x24 bytes per ribbon, the last two at the far end
+            float* p = reinterpret_cast<float*>(ADDR_CannonVerts + 0x24 * (4 * ribbon + v));
+            for (int k = 0; k < 3; ++k) p[k] += hit[k] - far_[k];
+        }
     return true;
 }
 
@@ -1889,7 +1912,11 @@ void RenderCannons(VoidFn orig) {
         const uint8_t* alive = w + 0x30C;
         const int cur = *reinterpret_cast<const int16_t*>(w + 4) & 31;
         if (newTick) {
-            for (int k = 0; k < 6; ++k) g_cannonRand[c][k] = CannonRandNext();
+            for (int k = 0; k < 6; ++k) {
+                const int now = CannonRandNext();
+                g_cannonRandPrev[c][k] = emitOk[c] ? g_cannonRand[c][k] : now;
+                g_cannonRand[c][k] = now;
+            }
             const bool added = emitOk[c] && cur != lastCur[c] && alive[cur];
             std::memcpy(emitPrev[c], added ? emitCurr[c] : pts + cur * 3, 12);
             std::memcpy(emitCurr[c], pts + cur * 3, 12);
@@ -3629,7 +3656,8 @@ void Init(HMODULE self) {
                 Log("broken glass blended");
             if (HookCall(SITE_Cannons1, reinterpret_cast<void*>(&HookedCannons1), reinterpret_cast<void**>(&g_origCannons1), EXPECT_Cannons) &&
                 HookCall(SITE_Cannons2, reinterpret_cast<void*>(&HookedCannons2), reinterpret_cast<void**>(&g_origCannons2), EXPECT_Cannons))
-                Log("water cannons blended (render patch=%d, rand hook=%d)", int(PatchCannonRender()), int(HookCannonRand()));
+                Log("water cannons blended (render patch=%d, rand hook=%d, line hook=%d)", int(PatchCannonRender()), int(HookCannonRand()),
+                    int(HookCall(SITE_CannonLine, reinterpret_cast<void*>(&HookedCannonLine), reinterpret_cast<void**>(&g_origCannonLine), EXPECT_CannonLine)));
         } else Log("interpolation hooks FAILED, running without interpolation");
     }
     if (HookCall(SITE_MapMove, reinterpret_cast<void*>(&HookedMapMove), reinterpret_cast<void**>(&g_origMapMove), EXPECT_MapMove) &&
