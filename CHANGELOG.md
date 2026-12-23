@@ -58,7 +58,7 @@ Thanks to **Flatroon1**, whose feedback on 0.9 led to these fixes.
 Small things that still moved 30 times per second, many of them from **Flatroon1**'s list. They now move on every frame.
 - **Arrows above people and vehicles** (missions, gang members, targets): they moved in jerks above someone who walks or
   drives, by half a metre at a time above a fast car. They follow them exactly now, and fade at the game's speed.
-- **Trees and grass** in the wind.
+- **Trees and grass** in the wind, and the grass that fades in the distance.
 - **Radar**: its zoom when you speed up or slow down.
 - **Bullet trails** that fade.
 - **Car wheels at high speed** no longer spin in jerks or backwards.
@@ -114,6 +114,9 @@ Small things that still moved 30 times per second, many of them from **Flatroon1
 #### World
 - **Faint flicker of the whole picture, the sky and the shadows**, at some hours and in some weathers, best seen at night: a
   rounding error of the original game.
+- **Mission markers and arrows**: one shown alone could fade faster and faster with the frame rate.
+- **Water cannons** (fire truck, SWAT tank): the splash where the jet hits something almost disappeared at very high
+  frame rates.
 - **Leaving a building**: the grass around is there at once.
 - **Scenery** ahead is asked for as the camera moves, on every frame, as in the original game: before, only once per step.
 
