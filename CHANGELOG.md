@@ -1,5 +1,127 @@
 # Changelog
 
+## v1.0.0
+
+The compatibility release, and the biggest round of fixes so far.
+
+Renewed120 now starts with any ASI loader and follows the raised limits of limit adjusters, so it works with many more
+mods and big mod packs: for example Project Eagle (GTA Stars & Stripes), where it did nothing at all before. New games
+load much faster, and the mouse and the keyboard answer sooner.
+
+Long random trips over the map, on foot and in all kinds of vehicles, from 60 fps to no limit at all, brought out many of
+the bugs fixed below. Those that come from the original game are marked.
+
+**If Renewed120 had no effect in your game and never wrote a `Renewed120.log`, try this version.**
+
+### Compatibility
+
+#### ASI loaders
+- **Silent's ASI Loader** (the `vorbisFile.dll` that comes with many mods and packs) is now supported. Before, the mod was
+  loaded but never started: no smooth picture, no log, no error. Only Ultimate ASI Loader could start it.
+- **Any other ASI loader** works the same way: the mod now starts by itself at the very beginning of the game.
+- Nothing changes with Ultimate ASI Loader.
+
+#### Limit adjusters
+- **fastman92 Limit Adjuster and others**: the mod now follows the size of the game's own lists of people, vehicles and
+  objects, whatever it is. Before, everything beyond 512 people, 512 vehicles and 1024 objects stayed at 30 frames per
+  second, and stuttered next to the rest.
+- Tried with room for 3800 people, 1000 vehicles and 70000 objects: all smooth.
+- **Helicopters** beyond the 256th vehicle place are handled too.
+- **Lights and shadows**: with more than 32 lights or 48 shadows at once (big fires, explosions, gunfights), a raised limit
+  made those of the game's simulation flicker. They now stay lit on every frame.
+- **Glow of the lamps**: its fade in and out stays smooth when a limit adjuster makes that list longer.
+- Nothing to set up, and no extra memory used without a limit adjuster.
+
+#### Framerate Vigilante
+- **Turned off by itself when it is there**, alone or built into another mod (`PECore.asi` of Project Eagle). It corrects
+  the game's physics for high frame rates; with Renewed120 the physics stay at 30 steps per second and do not need it.
+- Only its changes are undone: a mod that contains it keeps all its other functions.
+- The new setting `DisableFramerateVigilante=0` keeps it on.
+
+### Faster loading
+- **A new game loads about four times faster**: 1.5 seconds instead of 6.7 on the test PC, and 7 instead of 29 in Project
+  Eagle. It is now quicker than without the mod (3.5 and 16 seconds). The game waited for the monitor each time the
+  progress bar moved, once per file, and in a borderless window that wait was twice as long. Not with `VSync=1`.
+- **"Not responding" during long loadings**: Windows no longer takes the game for a frozen one.
+
+### Faster controls
+Thanks to **Flatroon1**, whose feedback on 0.9 led to these fixes.
+- **Mouse**: with an fps limit (the default), each frame waited after reading the mouse. It now waits before: the delay
+  goes from 8 to 4 ms at 120 fps, and from 16 to 4 ms at 60 fps. `FastControls=0` brings the old way back.
+- **Keyboard**: keys were always taken into account one step of the game late. The average delay goes from 54 to 20 ms.
+- **Very short key presses and mouse clicks** were often lost. They all count now, even when you press very fast
+  (tested at 12 times a second, from 60 fps to no limit).
+- **Changing weapon with the mouse wheel**: fast notches were lost (5 quick notches changed the weapon once). Each one
+  counts now, at once, and the weapon stops when the wheel stops, even with a free-spinning wheel.
+
+### Smoother details
+Small things that still moved 30 times per second, many of them from **Flatroon1**'s list. They now move on every frame.
+- **Arrows above people and vehicles** (missions, gang members, targets): they moved in jerks above someone who walks or
+  drives, by half a metre at a time above a fast car. They follow them exactly now, and fade at the game's speed.
+- **Trees and grass** in the wind.
+- **Radar**: its zoom when you speed up or slow down.
+- **Bullet trails** that fade.
+- **Car wheels at high speed** no longer spin in jerks or backwards.
+- **Screen**: fades to black and back.
+- **Sky**: shooting star, trails and lights of the planes far away.
+- **Lights**: street lamps and signs that fade in or out, and the glow of a motorcycle's headlight when it leans.
+- **Weather**: rain lines and heat haze.
+- **Jetpack** nozzles, and the view through a scope while CJ moves.
+- **Casino signs** that change picture no longer slide from one to the other, and scrolling signs loop without a jump.
+
+### Fixed
+
+#### Crashes and memory
+- **Crash with big mod packs**, after a few seconds or minutes of play: the mod could give a person a shadow that the game
+  had already taken back, and the game crashed when that person was removed. It only happened in games that use a lot of
+  memory.
+- **Exploding cars**: the parts that fly off could make the game ask for more than 600 MB of memory at once, for a shadow
+  that does not exist (bug of the original game, with the visual effects on medium or higher).
+- **Searchlights**: with more than four police helicopters lighting the ground at once, the game wrote past the end of its
+  list (bug of the original game).
+
+#### Vehicles
+- **Boats** were often drawn 2 to 4 metres away from their real place: CJ stood on the nose of the boat instead of at the
+  wheel. A boat left without a driver could even slide away on the screen, up to 80 metres.
+- **Loose bonnets**: when the wind tore one off, several flew away (4 at 120 fps, more without a limit). Broken doors,
+  bonnets and boots also swing like in the original game again.
+- **Vehicles that follow a scripted path** (OG Loc in Cut Throat Business, many other missions): in some turns they jumped
+  back and moved in jerks for a moment.
+- **Planes and the Vortex on sand**: their wheels and air cushion no longer move more often than the game does.
+
+#### People and weapons
+- **People who come into view** (when you look around or turn fast) could be missing or drawn far away for a few frames.
+- **Minigun**: its barrel turned 2.6 times too fast at 120 fps.
+- **Group commands**: holding the button to send the group away often did nothing (bug of the original game).
+
+#### Camera
+- **Camera cuts**, in cutscenes and scripted views: the picture slid from one shot to the next for a moment.
+- **Zooms with WidescreenFix**, in the cinematic camera, cutscenes and scripted views: they still moved 30 times a second.
+- **Aiming while walking**: the camera trailed slightly behind CJ between 60 and 240 fps.
+- **Aiming next to a wall**: at 240 fps and more, the camera could stay close to CJ after the wall. It moves back out as
+  in the original game now.
+- **Speed blur**: in the views that switch it off, it could come back between two steps of the game.
+
+#### Replays, menus and sound
+- **Replays (F1), dance and lowrider contests** play at the full frame rate: the game limited them to 30 fps by itself,
+  whatever its settings.
+- **The word "REPLAY"** blinked faster and faster with the frame rate. It blinks at the game's speed.
+- **Menus**: sliders moved with the keys or the pad, the statistics that scroll, messages that fade and the bar of the
+  user track scan are at their normal speed. Above 1000 fps, a key held on a slider moved it only once.
+- **Sound when the camera turns fast**: the pitch of nearby sounds could change, the game's own protection no longer
+  worked at high fps.
+
+#### World
+- **Faint flicker of the whole picture, the sky and the shadows**, at some hours and in some weathers, best seen at night: a
+  rounding error of the original game.
+- **Leaving a building**: the grass around is there at once.
+- **Scenery** ahead is asked for as the camera moves, on every frame, as in the original game: before, only once per step.
+
+### Added
+- **Clear message on a wrong game version**: Renewed120 needs GTA San Andreas 1.0 US. On another version it now says so
+  when the game starts, and the game goes on without it. Before, this was only written in the log.
+- **`Renewed120.log`** tells when raised limits or Framerate Vigilante were found: useful when you report a problem.
+
 ## v0.9
 
 A big fix release: effects, camera and menus that still ran at the wrong speed at high frame rates, the game's speed

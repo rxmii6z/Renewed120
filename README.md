@@ -17,6 +17,11 @@ frame rate (as high as your monitor) without breaking the game.
 - starts at the resolution of your desktop; a resolution picked in the game's menu is kept (`DesktopResolution`)
 - the game's own 30 fps frame limiter and its 14 ms wait per frame (~71 fps at most) are turned off (`NoFrameLimiter`)
 - precise frame cap: automatic (monitor refresh rate), a fixed value or no cap (`FpsCap`)
+- loading screens no longer wait for the monitor: a new game starts several times faster
+
+**Controls**
+- keyboard, mouse buttons and wheel followed on every frame: no late or lost press
+- with a frame cap, each frame starts as late as possible, so that it shows your latest move (`FastControls`)
 
 **Simulation / rendering split**
 - game logic at a fixed rate (`LogicHz`, 20 to 30, 30 by default), each step simulating exactly the same time (`FixedStep`)
@@ -58,9 +63,11 @@ Every option is explained in [Renewed120.ini](Renewed120.ini). Changes per versi
 ## Requirements
 
 - GTA San Andreas **1.0 US** exe (the memory addresses are for that version only: with another exe, such as the
-  Steam one, the mod writes it in `Renewed120.log` and does nothing)
-- [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader)
-- works alongside SilentPatch and DXVK (d3d9)
+  Steam one, the mod says so when the game starts and does nothing)
+- any ASI loader: [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader), Silent's ASI Loader...
+- works alongside SilentPatch, DXVK (d3d9) and limit adjusters such as fastman92's (raised limits are followed
+  automatically)
+- turns off Framerate Vigilante when it finds it: it is not needed with this mod (`DisableFramerateVigilante`)
 
 ## Install
 

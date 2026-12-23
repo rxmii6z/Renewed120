@@ -14,6 +14,7 @@ extern Timing g_timing;
 double NowUs();
 // A pool of the game holds more entities than the blend tables (a limit adjuster): those beyond are not blended.
 bool PoolOverflow();
+bool LargerPools(int& peds, int& vehicles, int& objects);   // true: a limit adjuster raised them
 
 void SetVehicleParts(bool on);      // blend vehicle child frames (wheels, doors, forks)
 bool VehicleParts();
@@ -32,6 +33,8 @@ void ApplyCamera(bool tickFrame, float alpha);
 void CapturePedFrames(bool tickFrame);
 // After PreRender, before the ped shadows and the scene are drawn: blend skeletons and vehicle/cutscene parts.
 void ApplyHierarchies(bool tickFrame, float alpha);
+// After PreRender: put back the frame of each boat, which it moves (see PutBoatsBack in interp.cpp).
+void PutBoatsBack();
 // Around CRenderer::PreRender on render-only frames: keep the vehicles' and peds' physics state untouched.
 void SaveVehicles();
 void SavePeds();
@@ -41,9 +44,11 @@ void RestoreVehicles();
 void Restore();
 // Menu open (a save may be loaded): forget every entity, skeleton and part kept for the blend.
 void Reset();
+bool CameraCut();   // the last tick moved the camera to another shot
 // The camera is not blended any more (or is again): nothing kept from before.
 void ForgetCamera();
 void NoteShownByCamera(uintptr_t ent);   // the camera turned this ped: not another mod
+bool RealVehicleMatrix(uintptr_t veh, uint8_t* cmat);   // the same for a vehicle: its CMatrix put as the last tick left it
 bool RealPosition(uintptr_t ped, float* pos);   // where the last tick left this ped (not the blended place shown)
 void KeepShownSkeletons();   // before the tick: the skeletons of the player and of his locked target as last shown
 void ShowKeptSkeletons(bool on);   // put them in / out, around the camera of the tick frame

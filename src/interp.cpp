@@ -38,9 +38,19 @@ struct Slot {
     Pose shown{};   // the blended pose last written
 };
 
-constexpr int MaxPed = 512, MaxVeh = 512, MaxObj = 1024;
-bool g_poolOverflow = false;   // a pool of the game is larger (limit adjuster)
-Slot g_ped[MaxPed], g_veh[MaxVeh], g_obj[MaxObj];
+// One slot per place in the game's pool, made as large as the pool (limit adjusters go up to tens of thousands). `live`
+// lists the places in use at the last tick, in order: only those are gone through, the others are never valid.
+struct Table {
+    Slot* slots = nullptr;
+    int* live = nullptr;
+    int cap = 0, n = 0;
+    Slot& operator[](int i) { return slots[i]; }
+    const int* begin() const { return live; }
+    const int* end() const { return live + n; }
+};
+constexpr int MinPed = 512, MinVeh = 512, MinObj = 1024;   // enough for the original game
+bool g_poolOverflow = false;   // a pool is larger than its table: no memory for it
+Table g_ped, g_veh, g_obj;
 
 // Child frames of a clump (wheels, doors, parts of cutscene objects): animated by the game once per tick.
 constexpr int MaxBones = 160;   // cars have many parts (doors, bonnet, boot, bumpers, ok/damaged variants)
@@ -49,13 +59,16 @@ struct BoneSet {
     void* f[MaxBones];
     Pose prev[MaxBones], curr[MaxBones];
     bool moved = false, applied = false;
+    bool wheels = false;                    // a car: wheelAngle holds its wheels' angles at the last tick
+    float wheelAngle[4], spin[MaxBones];    // spin: how much this part, a wheel, turned during the tick (0: another part)
 };
-BoneSet g_vehBones[MaxVeh];
+BoneSet* g_vehBones = nullptr;
 bool g_pedSkeleton = true;
 bool g_vehParts = true;
 bool g_csSkeleton = true;
 
 struct CamState { bool valid = false, applied = false; Pose prev{}, curr{}; } g_cam;
+bool g_shotCut = false;   // the last tick moved the camera to another shot: nothing is blended across it
 bool g_camNeedCapture = false;   // a tick ran: read the game's new camera once (ApplyCamera runs twice per frame)
 
 // ---- helpers (no C++ objects with destructors: they use SEH) -----------------------------
@@ -78,9 +91,13 @@ void Norm(float* v) {
     if (l > 1e-6f) { v[0] /= l; v[1] /= l; v[2] /= l; }
 }
 
+// The angle between two axes is wider than the one of this cosine. Their length is left out: the axes of a car that follows
+// a recorded path (missions) are up to 15% short.
+bool Turned(const float* a, const float* b, float cosine) { return Dot(a, b) < cosine * std::sqrt(Dot(a, a) * Dot(b, b)); }
+
 bool Teleported(const Pose& a, const Pose& b) {
     const float d[3] = {b.p[0] - a.p[0], b.p[1] - a.p[1], b.p[2] - a.p[2]};
-    return Dot(d, d) > TeleportDist * TeleportDist || Dot(a.a, b.a) < 0.5f || Dot(a.u, b.u) < 0.5f;
+    return Dot(d, d) > TeleportDist * TeleportDist || Turned(a.a, b.a, 0.5f) || Turned(a.u, b.u, 0.5f);
 }
 
 bool Same(const Pose& a, const Pose& b) { return std::memcmp(&a, &b, sizeof(Pose)) == 0; }
@@ -89,7 +106,7 @@ bool Same(const Pose& a, const Pose& b) { return std::memcmp(&a, &b, sizeof(Pose
 // (moved > 0.5 m or turned) is taken as the new real state, otherwise the blend put the old place back.
 bool MovedByOther(const Pose& expected, const Pose& found) {
     const float d[3] = {found.p[0] - expected.p[0], found.p[1] - expected.p[1], found.p[2] - expected.p[2]};
-    return Dot(d, d) > 0.25f || Dot(expected.a, found.a) < 0.95f || Dot(expected.u, found.u) < 0.95f;
+    return Dot(d, d) > 0.25f || Turned(expected.a, found.a, 0.95f) || Turned(expected.u, found.u, 0.95f);
 }
 
 // Entity / camera blend: linear, then re-orthonormalised (right-handed: right x up = at).
@@ -97,7 +114,7 @@ bool BlendBone(const Pose& a, const Pose& b, float t, Pose& o);
 void Blend(const Pose& a, const Pose& b, float t, Pose& o) {
     // Turning fast (more than 15 degrees in the step: a car rolling over, a thrown object): the straight blend below is
     // late, then early, so the real rotation is used.
-    if ((Dot(a.u, b.u) < 0.966f || Dot(a.a, b.a) < 0.966f) && AxisLen(a.r) > 0.5f && AxisLen(b.r) > 0.5f && BlendBone(a, b, t, o)) return;
+    if ((Turned(a.u, b.u, 0.966f) || Turned(a.a, b.a, 0.966f)) && AxisLen(a.r) > 0.5f && AxisLen(b.r) > 0.5f && BlendBone(a, b, t, o)) return;
     for (int i = 0; i < 3; ++i) {
         o.p[i] = a.p[i] + (b.p[i] - a.p[i]) * t;
         o.u[i] = a.u[i] + (b.u[i] - a.u[i]) * t;
@@ -109,6 +126,9 @@ void Blend(const Pose& a, const Pose& b, float t, Pose& o) {
 }
 
 bool CutsceneRunning() { return *reinterpret_cast<const uint8_t*>(ADDR_CutsceneRunning) != 0; }
+
+// In a cutscene the actors may be moved with the camera: not blended across a cut either.
+bool CutInScene() { return g_shotCut && CutsceneRunning(); }
 
 // ---- guarded game access -------------------------------------------------------------------
 struct EntPtrs { uint8_t* cmat; void* rwMat; void* frame; };
@@ -272,6 +292,10 @@ bool WriteBone(void* frame, const Pose& p) {
     __try { WritePose(static_cast<uint8_t*>(frame) + 0x10, p); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+bool ReadFrame(void* frame, Pose& p) {
+    __try { ReadPose(static_cast<const uint8_t*>(frame) + 0x10, p); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // Tick frames: shift curr to prev and read the new poses. A different frame list (new model, part added or removed)
 // starts again without blending.
 void SnapBones(BoneSet& b, void* root, bool fresh) {
@@ -292,16 +316,65 @@ void SnapBones(BoneSet& b, void* root, bool fresh) {
     }
 }
 
-void ApplyBones(BoneSet& b, float t) {
+// A car's wheels (nodes 2 to 7 at +0x648: right front, middle, rear, then left) turn by the angles at +0x828 (left front,
+// left rear, right front, right rear). From about 95 km/h a wheel turns by more than 150 degrees per tick, too much to be
+// told from two poses: the angles give the turn.
+void TurnX(Pose& p, float angle) {
+    const float s = std::sin(angle), c = std::cos(angle);
+    for (int k = 0; k < 3; ++k) {
+        const float u = p.u[k], a = p.a[k];
+        p.u[k] = u * c + a * s;
+        p.a[k] = a * c - u * s;
+    }
+}
+void ReadWheels(BoneSet& b, uintptr_t car, bool follows) {
+    static const int angleOf[6] = {2, 3, 3, 0, 1, 1};
+    std::memset(b.spin, 0, sizeof b.spin);
+    const bool have = b.wheels && follows;
+    b.wheels = false;
+    __try {
+        if (*reinterpret_cast<const int*>(car + 0x590) != 0 || *reinterpret_cast<const int*>(car + 0x594) != 0) return;   // cars only
+        const float* angle = reinterpret_cast<const float*>(car + 0x828);
+        void* const* nodes = reinterpret_cast<void* const*>(car + 0x648);
+        if (have) for (int j = 0; j < 6; ++j) {
+            const float turn = (angle[angleOf[j]] - b.wheelAngle[angleOf[j]]) * (j < 3 ? 1.0f : -1.0f);
+            if (!nodes[j + 2] || !(std::fabs(turn) > 1e-4f && std::fabs(turn) < 64.0f)) continue;
+            for (int k = 0; k < b.n; ++k) {
+                if (b.f[k] != nodes[j + 2]) continue;
+                Pose still = b.curr[k];
+                TurnX(still, -turn);   // must give the last pose back: a wheel made otherwise is left to the usual blend
+                const float l = Dot(still.u, still.u);
+                if (l > 1e-6f && Dot(still.u, b.prev[k].u) > 0.7f * l && Dot(still.a, b.prev[k].a) > 0.7f * l) { b.spin[k] = turn; b.moved = true; }
+                break;
+            }
+        }
+        std::memcpy(b.wheelAngle, angle, sizeof b.wheelAngle);
+        b.wheels = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+// again: PreRender ran once more since the tick and may have moved a part that did not move during it.
+bool ApplyBones(BoneSet& b, float t, bool again) {
+    bool changed = false;
     for (int i = 0; i < b.n; ++i) {
         const Pose& p0 = b.prev[i];
         const Pose& p1 = b.curr[i];
-        if (Same(p0, p1)) continue;
         Pose o{};
-        if (!BlendBone(p0, p1, t, o)) o = p1;                   // keep the real pose
+        if (b.wheels && b.spin[i] != 0.0f) {
+            Pose still = p1;
+            TurnX(still, -b.spin[i]);
+            if (!BlendBone(p0, still, t, o)) o = still;
+            TurnX(o, b.spin[i] * t);
+        } else if (Same(p0, p1)) {
+            Pose now{};
+            if (!again || !ReadFrame(b.f[i], now) || Same(now, p1)) continue;
+            o = p1;
+        } else if (!BlendBone(p0, p1, t, o)) o = p1;                   // keep the real pose
         WriteBone(b.f[i], o);
+        changed = true;
     }
-    b.applied = true;
+    b.applied |= changed;
+    return changed;
 }
 
 void RestoreBones(BoneSet& b) {
@@ -312,9 +385,14 @@ void RestoreBones(BoneSet& b) {
 
 // Tick frames capture the parts after PreRender (which rewrites some of them from the simulated state); every frame shows
 // them blended, the tick frame included.
-void StepBones(BoneSet& b, void* root, bool tickFrame, bool fresh, float alpha) {
-    if (tickFrame) { b.applied = false; SnapBones(b, root, fresh); }
-    if (b.moved) { ApplyBones(b, alpha); UpdateFrame(root); }
+void StepBones(BoneSet& b, void* root, bool tickFrame, bool fresh, float alpha, uintptr_t vehicle = 0) {
+    if (tickFrame) {
+        void* const first = b.n ? b.f[0] : nullptr;
+        b.applied = false;
+        SnapBones(b, root, fresh);
+        if (vehicle) ReadWheels(b, vehicle, !fresh && b.n && b.f[0] == first);
+    }
+    if ((b.moved || (vehicle && !tickFrame)) && ApplyBones(b, alpha, vehicle && !tickFrame)) UpdateFrame(root);
 }
 
 // ---- entity pools ------------------------------------------------------------------------------
@@ -326,7 +404,7 @@ bool GetPool(uintptr_t poolAddr, PoolView& v) {
         v.base = *reinterpret_cast<uint8_t**>(pool + OFF_PoolObjects);
         v.flags = *reinterpret_cast<uint8_t**>(pool + OFF_PoolFlags);
         v.size = *reinterpret_cast<int*>(pool + OFF_PoolSize);
-        return v.base && v.flags && v.size > 0 && v.size < 100000;
+        return v.base && v.flags && v.size > 0 && v.size < 1000000;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
@@ -345,21 +423,32 @@ bool EscalatorWrap(const Slot& s, const Pose& now, Pose& from) {
     return true;
 }
 
-void SnapshotPool(uintptr_t poolAddr, uintptr_t stride, Slot* slots, int maxSlots) {
+int UsedPlaces(const PoolView& v, int n, int* out) {
+    int used = 0;
+    __try { for (int i = 0; i < n; ++i) if (!(v.flags[i] & 0x80)) out[used++] = i; } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    return used;
+}
+uint8_t PlaceFlag(const PoolView& v, int i) {
+    __try { return v.flags[i]; } __except (EXCEPTION_EXECUTE_HANDLER) { return 0x80; }
+}
+bool FitTable(Table& t, int size);
+void ForgetSlot(Table& t, int i);
+
+void SnapshotPool(uintptr_t poolAddr, uintptr_t stride, Table& t) {
     PoolView v{};
-    if (!GetPool(poolAddr, v)) { for (int i = 0; i < maxSlots; ++i) slots[i].valid = false; return; }
-    const int n = v.size < maxSlots ? v.size : maxSlots;
-    if (v.size > maxSlots) g_poolOverflow = true;
-    for (int i = 0; i < n; ++i) {
-        Slot& s = slots[i];
-        uint8_t flag = 0x80;
-        __try { flag = v.flags[i]; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (!GetPool(poolAddr, v)) { for (int i : t) ForgetSlot(t, i); t.n = 0; return; }
+    if (!FitTable(t, v.size)) g_poolOverflow = true;
+    const int n = v.size < t.cap ? v.size : t.cap;
+    for (int i : t) if (i >= n || (PlaceFlag(v, i) & 0x80)) ForgetSlot(t, i);
+    t.n = UsedPlaces(v, n, t.live);
+    for (int i : t) {
+        Slot& s = t[i];
+        const uint8_t flag = PlaceFlag(v, i);
         s.applied = false;
-        if (flag & 0x80) { s.valid = false; continue; }          // free slot
         const uintptr_t ent = reinterpret_cast<uintptr_t>(v.base) + stride * i;
         Pose now{};
-        if (!ReadEntityPose(ent, now)) { s.valid = false; continue; }
-        const bool fresh = !s.valid || s.ent != ent || s.gen != flag;   // new entity: nothing to blend from
+        if (!ReadEntityPose(ent, now)) { ForgetSlot(t, i); continue; }
+        const bool fresh = !s.valid || s.ent != ent || s.gen != flag || CutInScene();   // new entity: nothing to blend from
         Pose from;
         if (!fresh && poolAddr == ADDR_ObjPool && EscalatorWrap(s, now, from)) s.prev = from;
         else s.prev = fresh ? now : s.curr;
@@ -368,12 +457,11 @@ void SnapshotPool(uintptr_t poolAddr, uintptr_t stride, Slot* slots, int maxSlot
         s.ent = ent; s.gen = flag; s.valid = true;
         s.shown = s.curr;
     }
-    for (int i = n; i < maxSlots; ++i) slots[i].valid = false;
 }
 
-void ApplyPool(Slot* slots, int maxSlots, float alpha) {
-    for (int i = 0; i < maxSlots; ++i) {
-        Slot& s = slots[i];
+void ApplyPool(Table& t, float alpha) {
+    for (int i : t) {
+        Slot& s = t[i];
         if (!s.valid) continue;
         Pose now{};
         if (ReadEntityPose(s.ent, now) && MovedByOther(s.shown, now)) {   // moved by another mod: keep it there
@@ -388,9 +476,9 @@ void ApplyPool(Slot* slots, int maxSlots, float alpha) {
     }
 }
 
-void RestorePool(Slot* slots, int maxSlots) {
-    for (int i = 0; i < maxSlots; ++i) {
-        Slot& s = slots[i];
+void RestorePool(Table& t) {
+    for (int i : t) {
+        Slot& s = t[i];
         if (!s.applied) continue;
         s.applied = false;
         Pose now{};
@@ -411,7 +499,7 @@ struct HierSet {
     int n = 0;
     Pose prev[MaxHier], curr[MaxHier];
 };
-HierSet g_pedHier[MaxPed];
+HierSet* g_pedHier = nullptr;
 
 bool GetHier(uintptr_t ent, void*& hier, uint8_t*& mats, int& n) {
     __try {
@@ -456,8 +544,8 @@ void PoseToWorld(const Pose& M, const Pose& l, Pose& w) {
 
 // The ped frame as it was right before CRenderer::PreRender, which shifts the frame of some peds (lying / dead ones) a bit
 // more on every call. The skeleton is anchored to this pose and the frame is put back.
-Pose g_pedPre[MaxPed];
-bool g_pedPreOk[MaxPed];
+Pose* g_pedPre = nullptr;
+bool* g_pedPreOk = nullptr;
 bool PedAnchor(int i, uintptr_t ent, Pose& M) {
     if (g_pedPreOk[i]) { M = g_pedPre[i]; return true; }
     return EntityMatrix(ent, M);
@@ -474,9 +562,16 @@ void ResetPedFrame(int i) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
+// The game only poses the skeleton of a ped it is about to draw (0x400 of +0x474, cleared by each tick). Until then the
+// matrices are those of another time, or were never written.
+bool Posed(uintptr_t ped) {
+    __try { return (*reinterpret_cast<const uint32_t*>(ped + 0x474) & 0x400u) != 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // One skeleton: captured (relative to its anchor) on tick frames, blended on every frame. pedIdx < 0 = an object
 // (cutscene characters are skinned objects, not peds), anchored to its frame.
 void HierStep(Slot& s, HierSet& h, int pedIdx, bool tickFrame, float alpha) {
+    if (pedIdx >= 0 && (tickFrame || !h.valid) && !Posed(s.ent)) { h.valid = false; h.applied = false; return; }
     auto anchor = [&](Pose& M) { return pedIdx >= 0 ? PedAnchor(pedIdx, s.ent, M) : EntityMatrix(s.ent, M); };
     void* hier = nullptr; uint8_t* mats = nullptr; int n = 0;
     if (!GetHier(s.ent, hier, mats, n)) { h.valid = false; h.applied = false; return; }
@@ -487,7 +582,7 @@ void HierStep(Slot& s, HierSet& h, int pedIdx, bool tickFrame, float alpha) {
         for (int k = 0; k < n; ++k) { Pose l; PoseToLocal(M, now[k], l); now[k] = l; }
         h.moved = false;
         for (int k = 0; k < n; ++k) {
-            h.prev[k] = sameSet ? h.curr[k] : now[k];
+            h.prev[k] = sameSet && !(pedIdx < 0 && CutInScene()) ? h.curr[k] : now[k];
             h.curr[k] = now[k];
             if (!Same(h.prev[k], h.curr[k])) h.moved = true;
         }
@@ -524,7 +619,7 @@ void RestoreHier(HierSet& h, const Slot& s) {
 
 void UpdatePedHierarchies(bool tickFrame, float alpha) {
     if (!g_pedSkeleton) return;
-    for (int i = 0; i < MaxPed; ++i) {
+    for (int i : g_ped) {
         Slot& s = g_ped[i];
         HierSet& h = g_pedHier[i];
         if (!s.valid) { h.valid = false; h.applied = false; continue; }
@@ -544,14 +639,13 @@ void ClearCutscene() {
 }
 
 void FindCutsceneObjects() {
-    bool taken[MaxObj] = {};
     for (auto& c : g_cs) {   // keep the ones still there
         if (!c.used) continue;
-        if (!g_obj[c.slot].valid || g_obj[c.slot].ent != c.ent) { c.used = false; c.h.valid = false; c.b.n = 0; c.b.moved = false; continue; }
-        taken[c.slot] = true;
+        if (!g_obj[c.slot].valid || g_obj[c.slot].ent != c.ent) { c.used = false; c.h.valid = false; c.b.n = 0; c.b.moved = false; }
     }
-    for (int i = 0; i < MaxObj; ++i) {
-        if (!g_obj[i].valid || taken[i]) continue;
+    auto taken = [](int i) { for (const auto& c : g_cs) if (c.used && c.slot == i) return true; return false; };
+    for (int i : g_obj) {
+        if (!g_obj[i].valid || taken(i)) continue;
         void* h = nullptr; uint8_t* m = nullptr; int n = 0;
         const bool skinned = GetHier(g_obj[i].ent, h, m, n);
         if (!skinned && !IsCutsceneObject(g_obj[i].ent) && !IsAnimatedClump(g_obj[i].ent)) continue;
@@ -595,7 +689,7 @@ void UpdateCutscene(bool tickFrame, float alpha) {
         if (!c.used) continue;
         if (c.skinned) { HierStep(g_obj[c.slot], c.h, -1, tickFrame, alpha); continue; }
         EntPtrs e{};
-        if (GetEntity(c.ent, e)) StepBones(c.b, e.frame, tickFrame, c.b.n == 0, alpha);
+        if (GetEntity(c.ent, e)) StepBones(c.b, e.frame, tickFrame, c.b.n == 0 || CutInScene(), alpha);
     }
     FixAttachedProps();
 }
@@ -611,9 +705,9 @@ void RestoreCutscene() {
 // ---- vehicle parts ---------------------------------------------------------------------------
 // Wheels, doors, forks... are child frames that PreRender rewrites on every frame from the last simulated state: handled
 // after it, like the skeletons.
-uintptr_t g_vehPartsEnt[MaxVeh];
+uintptr_t* g_vehPartsEnt = nullptr;
 void UpdateVehicleParts(bool tickFrame, float alpha) {
-    for (int i = 0; i < MaxVeh; ++i) {
+    for (int i : g_veh) {
         Slot& s = g_veh[i];
         BoneSet& b = g_vehBones[i];
         if (!g_vehParts || !s.valid) { b.n = 0; b.moved = false; g_vehPartsEnt[i] = 0; continue; }
@@ -621,7 +715,7 @@ void UpdateVehicleParts(bool tickFrame, float alpha) {
         if (!GetEntity(s.ent, e)) { b.n = 0; b.moved = false; continue; }
         const bool fresh = g_vehPartsEnt[i] != s.ent;
         if (fresh && !tickFrame) continue;   // a new vehicle starts at its first tick
-        StepBones(b, e.frame, tickFrame, fresh, alpha);
+        StepBones(b, e.frame, tickFrame, fresh, alpha, s.ent);
         g_vehPartsEnt[i] = s.ent;
     }
 }
@@ -634,7 +728,24 @@ uint8_t* CameraFrame() {
         return *reinterpret_cast<uint8_t**>(cam + 4);
     } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
-float g_camStep = 0.0f, g_camPrevU[3] = {0, 0, 0};
+// A cut to another shot can be only a few metres, or on the spot: a sudden step, or a turn of more than 30 degrees.
+void FindShotCut() {
+    static Pose last{};
+    static float lastStep = 0.0f;
+    static bool have = false;
+    Pose now{};
+    g_shotCut = false;
+    uint8_t* f = CameraFrame();
+    if (!f || !ReadFrame(f, now)) { have = false; return; }
+    if (have) {
+        const float d[3] = {now.p[0] - last.p[0], now.p[1] - last.p[1], now.p[2] - last.p[2]};
+        const float step = AxisLen(d), l = AxisLen(now.a) * AxisLen(last.a), least = CutsceneRunning() ? 1.0f : 2.0f;
+        g_shotCut = (step > least && step > 4.0f * lastStep + 0.25f) || (l > 1e-6f && Dot(now.a, last.a) < 0.87f * l);
+        lastStep = step;
+    }
+    last = now;
+    have = true;
+}
 
 // ---- physics guard around CRenderer::PreRender on render-only frames ----------------------------
 // PreRender changes vehicle and ped members (suspension, wheel state...) on every call: called several times per tick, it
@@ -642,17 +753,17 @@ float g_camStep = 0.0f, g_camPrevU[3] = {0, 0, 0};
 // Pointers (lists, sub-objects created or freed in the meantime) are left alone: putting those back crashes the game.
 bool LooksLikePointer(uint32_t v) { return v >= 0x10000u && v < 0x3A000000u; }
 
-// Above 0x3A000000 (reached with DXVK, limit adjusters...) the bits of a pointer are also those of an ordinary float. So
-// the pointer fields are learned per class (vtable): a field whose non-zero values always had the shape of an address over
-// a few thousand looks is one; a single value of another shape marks it as plain data for good.
+// Above 0x3A000000 (reached with DXVK, limit adjusters, big mod packs...) the bits of a pointer are also those of an
+// ordinary float. So the fields are learned per class (vtable): a value that could be an address is left alone until its
+// field has held something no address can be.
 constexpr int MaxFields = STRIDE_Veh / 4, MaxClasses = 24;
-constexpr uint16_t PtrFieldLooks = 2000;
+constexpr size_t FIELD_Shadow = 0x134 / 4;   // CPhysical::m_pShadowData: given and handed back while the frame is drawn
 // The other way round, a very small number (a speed, a lean) has the bits of a low address. A field seen several times with
 // the bits of an ordinary number that no address can have (not a multiple of 4, between 0.0001 and 8 million) holds
 // numbers: always put back.
 constexpr uint8_t NumberLooks = 8;
 bool NumberShaped(uint32_t v) { const uint32_t m = v & 0x7FFFFFFFu; return (v & 3u) != 0 && m >= 0x38D1B717u && m < 0x4B000000u; }
-struct FieldTypes { uintptr_t vt; uint16_t ptrLooks[MaxFields]; bool data[MaxFields]; uint8_t numLooks[MaxFields]; };
+struct FieldTypes { uintptr_t vt; bool data[MaxFields]; uint8_t numLooks[MaxFields]; };
 FieldTypes g_fieldTypes[MaxClasses];   // all zero at start
 FieldTypes* TypesFor(uintptr_t vt, bool add) {
     if (!vt) return nullptr;
@@ -662,7 +773,8 @@ FieldTypes* TypesFor(uintptr_t vt, bool add) {
     }
     return nullptr;
 }
-bool AddressShaped(uint32_t v) { return v >= 0x10000u && v < 0x80000000u && (v & 3u) == 0 && (v & 0xFFFu) != 0; }
+// Up to 4 GB (exe with the large address flag); round numbers such as 1.0f end with 16 zero bits.
+bool AddressShaped(uint32_t v) { return v >= 0x10000u && (v & 3u) == 0 && (v & 0xFFFFu) != 0; }
 void LearnFields(const uint8_t* saved, size_t size) {
     const auto* s = reinterpret_cast<const uint32_t*>(saved);
     FieldTypes* t = TypesFor(s[0], true);
@@ -670,9 +782,7 @@ void LearnFields(const uint8_t* saved, size_t size) {
     for (size_t i = 1; i < size / 4 && i < size_t(MaxFields); ++i) {
         const uint32_t v = s[i];
         if (t->numLooks[i] < NumberLooks && NumberShaped(v)) ++t->numLooks[i];
-        if (!v || t->data[i]) continue;
-        if (!AddressShaped(v)) t->data[i] = true;
-        else if (t->ptrLooks[i] < PtrFieldLooks) ++t->ptrLooks[i];
+        if (v && !AddressShaped(v)) t->data[i] = true;
     }
 }
 void RestoreScalars(void* dst, const uint8_t* saved, size_t size) {
@@ -681,22 +791,22 @@ void RestoreScalars(void* dst, const uint8_t* saved, size_t size) {
     const FieldTypes* t = TypesFor(s[0], false);
     for (size_t i = 0; i < size / 4; ++i) {
         const uint32_t now = d[i], old = s[i];
-        if (now == old) continue;
+        if (now == old || i == FIELD_Shadow) continue;
         if (t && i < size_t(MaxFields) && t->numLooks[i] >= NumberLooks) { d[i] = old; continue; }   // a field of numbers
         if (LooksLikePointer(now) || LooksLikePointer(old)) continue;
-        if (t && i < size_t(MaxFields) && !t->data[i] && t->ptrLooks[i] >= PtrFieldLooks) continue;   // a learned pointer field
+        if ((!t || i >= size_t(MaxFields) || !t->data[i]) && (AddressShaped(now) || AddressShaped(old))) continue;
         d[i] = old;
     }
 }
 
-uint8_t g_vehSave[MaxVeh][STRIDE_Veh];
-bool g_vehSaved[MaxVeh];
-uint8_t g_pedSave[MaxPed][STRIDE_Ped];
-bool g_pedSaved[MaxPed];
+uint8_t (*g_vehSave)[STRIDE_Veh] = nullptr;
+bool* g_vehSaved = nullptr;
+uint8_t (*g_pedSave)[STRIDE_Ped] = nullptr;
+bool* g_pedSaved = nullptr;
 // The entity's CMatrix is a separate object: PreRender can move it too (lying peds).
-uint8_t g_pedMat[MaxPed][0x40], g_vehMat[MaxVeh][0x40];
-uint8_t* g_pedMatPtr[MaxPed];
-uint8_t* g_vehMatPtr[MaxVeh];
+uint8_t (*g_pedMat)[0x40] = nullptr, (*g_vehMat)[0x40] = nullptr;
+uint8_t** g_pedMatPtr = nullptr;
+uint8_t** g_vehMatPtr = nullptr;
 void SaveMat(uintptr_t ent, uint8_t* dst, uint8_t*& ptr) {
     ptr = nullptr;
     __try {
@@ -722,10 +832,10 @@ void RestoreMat(uintptr_t ent, const uint8_t* src, uint8_t* ptr) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 template <size_t Size>
-void SaveAll(const Slot* slots, int n, uint8_t (*save)[Size], bool* saved, uint8_t (*mat)[0x40], uint8_t** matPtr) {
+void SaveAll(Table& slots, uint8_t (*save)[Size], bool* saved, uint8_t (*mat)[0x40], uint8_t** matPtr) {
     static unsigned calls = 0;
     const bool learn = (++calls % 6) == 0;   // about once per tick is enough
-    for (int i = 0; i < n; ++i) {
+    for (int i : slots) {
         saved[i] = false;
         if (!slots[i].valid) continue;
         SaveMat(slots[i].ent, mat[i], matPtr[i]);
@@ -735,8 +845,8 @@ void SaveAll(const Slot* slots, int n, uint8_t (*save)[Size], bool* saved, uint8
     }
 }
 template <size_t Size>
-void RestoreAll(const Slot* slots, int n, uint8_t (*save)[Size], bool* saved, uint8_t (*mat)[0x40], uint8_t** matPtr) {
-    for (int i = 0; i < n; ++i) {
+void RestoreAll(Table& slots, uint8_t (*save)[Size], bool* saved, uint8_t (*mat)[0x40], uint8_t** matPtr) {
+    for (int i : slots) {
         if (!saved[i]) continue;
         if (MatMovedByOther(slots[i].ent, mat[i], matPtr[i])) { saved[i] = false; continue; }   // keep what the other mod did
         RestoreMat(slots[i].ent, mat[i], matPtr[i]);
@@ -744,6 +854,47 @@ void RestoreAll(const Slot* slots, int n, uint8_t (*save)[Size], bool* saved, ui
         __except (EXCEPTION_EXECUTE_HANDLER) {}
         saved[i] = false;
     }
+}
+
+// ---- size of the tables ------------------------------------------------------------------------
+// The place is free (or its entity cannot be read): nothing of the last one may reach the next.
+void ForgetSlot(Table& t, int i) {
+    t[i].valid = t[i].applied = false;
+    if (&t == &g_ped) { g_pedHier[i].valid = g_pedHier[i].applied = false; g_pedSaved[i] = false; g_pedPreOk[i] = false; }
+    else if (&t == &g_veh) { BoneSet& b = g_vehBones[i]; b.n = 0; b.moved = b.applied = false; g_vehSaved[i] = false; g_vehPartsEnt[i] = 0; }
+}
+// Hands out the arrays of a table one after the other. Run twice: without a block to count the bytes, then on the block.
+struct Block {
+    uint8_t* at; size_t used; int n;
+    template <class T> void Take(T*& p) { if (at) p = reinterpret_cast<T*>(at + used); used += (sizeof(T) * size_t(n) + 63) & ~size_t(63); }
+};
+void LayOut(Table& t, Block& b) {
+    b.Take(t.slots); b.Take(t.live);
+    if (&t == &g_ped) {
+        b.Take(g_pedHier); b.Take(g_pedPre); b.Take(g_pedPreOk); b.Take(g_pedSaved); b.Take(g_pedSave); b.Take(g_pedMat); b.Take(g_pedMatPtr);
+    } else if (&t == &g_veh) {
+        b.Take(g_vehBones); b.Take(g_vehPartsEnt); b.Take(g_vehSaved); b.Take(g_vehSave); b.Take(g_vehMat); b.Take(g_vehMatPtr);
+    }
+}
+// One zeroed block per table, only made again when the game's pool is larger: what it held is then forgotten.
+bool FitTable(Table& t, int size) {
+    const int least = &t == &g_ped ? MinPed : &t == &g_veh ? MinVeh : MinObj;
+    if (size <= t.cap) return true;
+    if (size < least) size = least;
+    Block b{nullptr, 0, size};
+    LayOut(t, b);
+    b.at = static_cast<uint8_t*>(VirtualAlloc(nullptr, b.used, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!b.at) {
+        if (!t.cap && size > least) FitTable(t, least);   // better a part of the entities than none
+        return false;
+    }
+    if (&t == &g_obj) ClearCutscene();   // its entries point into the old table
+    void* const old = t.slots;
+    b.used = 0;
+    LayOut(t, b);
+    t.cap = size; t.n = 0;
+    if (old) VirtualFree(old, 0, MEM_RELEASE);
+    return true;
 }
 
 }  // namespace
@@ -757,12 +908,17 @@ double NowUs() {
 }
 
 bool PoolOverflow() { return g_poolOverflow; }
+bool LargerPools(int& peds, int& vehicles, int& objects) {
+    peds = g_ped.cap; vehicles = g_veh.cap; objects = g_obj.cap;
+    return peds > MinPed || vehicles > MinVeh || objects > MinObj;
+}
 void ForgetCamera() { g_cam.valid = g_cam.applied = false; }
 
 // The camera run on every frame turns the player to where it aims, far from the heading of the simulation when he runs one
 // way and aims another: that pose is noted as the one shown, or MovedByOther would take it for another mod's.
 void NoteShownByCamera(uintptr_t ent) {
-    for (auto& s : g_ped) {
+    for (int i : g_ped) {
+        Slot& s = g_ped[i];
         if (!s.valid || s.ent != ent) continue;
         Pose now{};
         if (ReadEntityPose(s.ent, now)) s.shown = now;
@@ -770,8 +926,20 @@ void NoteShownByCamera(uintptr_t ent) {
     }
 }
 
+bool RealVehicleMatrix(uintptr_t veh, uint8_t* cmat) {
+    for (int i : g_veh) {
+        const Slot& s = g_veh[i];
+        if (!s.valid || s.ent != veh) continue;
+        if (!s.applied) return false;
+        WritePose(cmat, s.curr);
+        return true;
+    }
+    return false;
+}
+
 bool RealPosition(uintptr_t ped, float* pos) {
-    for (const auto& s : g_ped) {
+    for (int i : g_ped) {
+        const Slot& s = g_ped[i];
         if (!s.valid || s.ent != ped) continue;
         std::memcpy(pos, s.curr.p, 12);
         return true;
@@ -841,11 +1009,11 @@ bool CutsceneSkeleton() { return g_csSkeleton; }
 
 // The game can delete entities outside the tick (new game, save loaded). A slot whose entity is gone is forgotten before
 // anything is written back: its matrix, skeleton and part frames are freed memory.
-void DropDeadPool(uintptr_t poolAddr, uintptr_t stride, Slot* slots, int maxSlots, HierSet* hier, BoneSet* bones) {
+void DropDeadPool(uintptr_t poolAddr, uintptr_t stride, Table& t, HierSet* hier, BoneSet* bones) {
     PoolView v{};
     const bool ok = GetPool(poolAddr, v);
-    for (int i = 0; i < maxSlots; ++i) {
-        Slot& s = slots[i];
+    for (int i : t) {
+        Slot& s = t[i];
         if (!s.valid) continue;
         bool alive = false;
         if (ok && i < v.size) {
@@ -859,26 +1027,46 @@ void DropDeadPool(uintptr_t poolAddr, uintptr_t stride, Slot* slots, int maxSlot
     }
 }
 void DropDead() {
-    DropDeadPool(ADDR_PedPool, STRIDE_Ped, g_ped, MaxPed, g_pedHier, nullptr);
-    DropDeadPool(ADDR_VehPool, STRIDE_Veh, g_veh, MaxVeh, nullptr, g_vehBones);
-    DropDeadPool(ADDR_ObjPool, STRIDE_Obj, g_obj, MaxObj, nullptr, nullptr);
+    DropDeadPool(ADDR_PedPool, STRIDE_Ped, g_ped, g_pedHier, nullptr);
+    DropDeadPool(ADDR_VehPool, STRIDE_Veh, g_veh, nullptr, g_vehBones);
+    DropDeadPool(ADDR_ObjPool, STRIDE_Obj, g_obj, nullptr, nullptr);
     for (auto& c : g_cs) {
         if (c.used && !g_obj[c.slot].valid) { c.used = false; c.h.applied = false; c.b.applied = false; }
     }
 }
 
+bool CameraCut() { return g_shotCut; }
+
+// ---- boats -------------------------------------------------------------------------------------
+// CBoat::PreRender moves the boat's frame to its propeller to place the spray, and leaves it there without telling
+// RenderWare. Blending the parts updates the frame: the whole boat was drawn metres away.
+constexpr uintptr_t VT_Boat = 0x8721A0;
+void PutBoatsBack() {
+    PoolView v{};
+    if (!GetPool(ADDR_VehPool, v)) return;
+    for (int i = 0; i < v.size; ++i) {
+        if (PlaceFlag(v, i) & 0x80) continue;
+        const uintptr_t ent = reinterpret_cast<uintptr_t>(v.base + size_t(STRIDE_Veh) * i);
+        __try { if (*reinterpret_cast<const uintptr_t*>(ent) != VT_Boat) continue; } __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
+        EntPtrs e{};
+        if (!GetEntity(ent, e)) continue;
+        __try { std::memcpy(static_cast<uint8_t*>(e.rwMat) + 0x30, e.cmat + 0x30, 12); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+}
+
 void OnTick() {
     g_camNeedCapture = true;
-    SnapshotPool(ADDR_PedPool, STRIDE_Ped, g_ped, MaxPed);
-    SnapshotPool(ADDR_VehPool, STRIDE_Veh, g_veh, MaxVeh);   // parts: see UpdateVehicleParts
-    SnapshotPool(ADDR_ObjPool, STRIDE_Obj, g_obj, MaxObj);
+    FindShotCut();
+    SnapshotPool(ADDR_PedPool, STRIDE_Ped, g_ped);
+    SnapshotPool(ADDR_VehPool, STRIDE_Veh, g_veh);   // parts: see UpdateVehicleParts
+    SnapshotPool(ADDR_ObjPool, STRIDE_Obj, g_obj);
 }
 
 void ApplyEntities(float alpha) {
     DropDead();
-    ApplyPool(g_ped, MaxPed, alpha);
-    ApplyPool(g_veh, MaxVeh, alpha);
-    ApplyPool(g_obj, MaxObj, alpha);
+    ApplyPool(g_ped, alpha);
+    ApplyPool(g_veh, alpha);
+    ApplyPool(g_obj, alpha);
 }
 
 void ApplyHierarchies(bool tickFrame, float alpha) {
@@ -886,14 +1074,14 @@ void ApplyHierarchies(bool tickFrame, float alpha) {
     UpdateVehicleParts(tickFrame, alpha);
     UpdatePedHierarchies(tickFrame, alpha);
     UpdateCutscene(tickFrame, alpha);
-    for (int i = 0; i < MaxPed; ++i) g_pedPreOk[i] = false;
+    for (int i : g_ped) g_pedPreOk[i] = false;
 }
 
 // The ped frames right before PreRender (see g_pedPre). On render-only frames a frame that a previous PreRender moved is
 // put back first, so it does not drift further.
 void CapturePedFrames(bool tickFrame) {
     DropDead();
-    for (int i = 0; i < MaxPed; ++i) {
+    for (int i : g_ped) {
         g_pedPreOk[i] = g_ped[i].valid && ReadEntityPose(g_ped[i].ent, g_pedPre[i]);
         if (!g_pedPreOk[i] || tickFrame) continue;
         Pose f{};
@@ -911,16 +1099,8 @@ void ApplyCamera(bool tickFrame, float alpha) {
             if (!g_cam.valid) g_cam.prev = g_cam.curr = now;
             else {
                 g_cam.prev = g_cam.curr; g_cam.curr = now;
-                const float d[3] = {now.p[0] - g_cam.prev.p[0], now.p[1] - g_cam.prev.p[1], now.p[2] - g_cam.prev.p[2]};
-                const float step = AxisLen(d);
-                // cutscene shots: a cut can be only a few metres
-                const float la = AxisLen(now.u), lb = AxisLen(g_camPrevU);
-                const bool turned = la > 1e-6f && lb > 1e-6f && Dot(now.u, g_camPrevU) / (la * lb) < 0.87f;   // > ~30 deg
-                const bool cut = CutsceneRunning() && ((step > 1.0f && step > 4.0f * g_camStep + 0.25f) || turned);
-                if (Teleported(g_cam.prev, g_cam.curr) || cut) g_cam.prev = g_cam.curr;
-                g_camStep = step;
+                if (Teleported(g_cam.prev, g_cam.curr) || g_shotCut) g_cam.prev = g_cam.curr;
             }
-            std::memcpy(g_camPrevU, now.u, 12);
             g_cam.valid = true;
         }
         if (Same(g_cam.prev, g_cam.curr)) { g_cam.applied = false; return; }   // unchanged: nothing to blend
@@ -931,29 +1111,28 @@ void ApplyCamera(bool tickFrame, float alpha) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { g_cam.applied = false; }
 }
 
-void SavePeds() { SaveAll<STRIDE_Ped>(g_ped, MaxPed, g_pedSave, g_pedSaved, g_pedMat, g_pedMatPtr); }
-void RestorePeds() { RestoreAll<STRIDE_Ped>(g_ped, MaxPed, g_pedSave, g_pedSaved, g_pedMat, g_pedMatPtr); }
-void SaveVehicles() { SaveAll<STRIDE_Veh>(g_veh, MaxVeh, g_vehSave, g_vehSaved, g_vehMat, g_vehMatPtr); }
-void RestoreVehicles() { RestoreAll<STRIDE_Veh>(g_veh, MaxVeh, g_vehSave, g_vehSaved, g_vehMat, g_vehMatPtr); }
+void SavePeds() { SaveAll<STRIDE_Ped>(g_ped, g_pedSave, g_pedSaved, g_pedMat, g_pedMatPtr); }
+void RestorePeds() { RestoreAll<STRIDE_Ped>(g_ped, g_pedSave, g_pedSaved, g_pedMat, g_pedMatPtr); }
+void SaveVehicles() { SaveAll<STRIDE_Veh>(g_veh, g_vehSave, g_vehSaved, g_vehMat, g_vehMatPtr); }
+void RestoreVehicles() { RestoreAll<STRIDE_Veh>(g_veh, g_vehSave, g_vehSaved, g_vehMat, g_vehMatPtr); }
 
 // Loading a save (or a new game) from the menu frees and rebuilds every entity, and the pools come back with the same slot
 // markers. Nothing is simulated nor blended while the menu is open: all blend state is forgotten.
 void Reset() {
-    for (int i = 0; i < MaxPed; ++i) { g_ped[i].valid = g_ped[i].applied = false; g_pedHier[i].valid = g_pedHier[i].applied = false; g_pedSaved[i] = false; g_pedPreOk[i] = false; }
-    for (int i = 0; i < MaxVeh; ++i) { g_veh[i].valid = g_veh[i].applied = false; g_vehBones[i].n = 0; g_vehBones[i].moved = g_vehBones[i].applied = false; g_vehSaved[i] = false; g_vehPartsEnt[i] = 0; }
-    for (int i = 0; i < MaxObj; ++i) g_obj[i].valid = g_obj[i].applied = false;
+    Table* const all[3] = {&g_ped, &g_veh, &g_obj};
+    for (Table* t : all) { for (int i : *t) ForgetSlot(*t, i); t->n = 0; }
     ClearCutscene();
     g_cam.valid = g_cam.applied = false;
 }
 
 void Restore() {
     DropDead();
-    RestorePool(g_ped, MaxPed);
-    for (int i = 0; i < MaxPed; ++i) RestoreHier(g_pedHier[i], g_ped[i]);
-    for (auto& b : g_vehBones) RestoreBones(b);
-    RestorePool(g_veh, MaxVeh);
+    RestorePool(g_ped);
+    for (int i : g_ped) RestoreHier(g_pedHier[i], g_ped[i]);
+    for (int i : g_veh) RestoreBones(g_vehBones[i]);
+    RestorePool(g_veh);
     RestoreCutscene();
-    RestorePool(g_obj, MaxObj);
+    RestorePool(g_obj);
     if (g_cam.applied) {
         uint8_t* f = CameraFrame();
         if (f) { __try { WritePose(f + 0x10, g_cam.curr); WritePose(f + 0x50, g_cam.curr); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
