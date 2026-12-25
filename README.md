@@ -1,97 +1,142 @@
-# Renewed120
+<p align="center"><img src="rendering.png" width="820" alt="Renewed120: the physics run at 30 Hz, the picture at 120 fps and more"></p>
 
-ASI plugin for **GTA San Andreas 1.0 US** (work in progress, part of the GTA SA Renewed project).
+<p align="center">
+  <b>GTA San Andreas at 120 fps and more, with the physics of the original game.</b><br>
+  <a href="https://github.com/rxmii6z/Renewed120/releases/latest">Download</a> &middot;
+  <a href="https://www.nexusmods.com/gtasanandreas/mods/3203">Nexus Mods</a> &middot;
+  <a href="https://www.youtube.com/watch?v=uPssjMR5gXg">Video</a> &middot;
+  <a href="CHANGELOG.md">Changelog</a> &middot;
+  <a href="https://github.com/rxmii6z/Renewed120/issues">Report a bug</a>
+</p>
 
-GTA SA ties its whole simulation to the frame rate: above 30 fps physics, animations and many effects start to misbehave.
-Renewed120 separates the two. The world is simulated at a fixed rate (30 Hz by default) exactly like the original
-game, and every frame drawn in between shows a smooth blend of the last two simulated states. The result is a high
-frame rate (as high as your monitor) without breaking the game.
+GTA San Andreas was made for 30 fps. Above that, driving, swimming, animations and many effects start to go wrong.
 
-<img width="1671" height="941" alt="rendering" src="https://github.com/user-attachments/assets/5f4dd97c-2169-4fee-81cc-472cbd4d44fc" />
+Renewed120 keeps the game running at its own 30 steps per second, and draws smooth pictures in between: as many as your
+monitor can show. The game stays the same, only the picture changes.
 
-## Features
+![The same drive at 30 and at 120 fps](docs/30-vs-120.webp)
 
-**Display**
-- uses the monitor's refresh rate instead of the fixed 60 Hz (`RefreshRateFix`, `ForceHz`)
-- borderless windowed fullscreen, no mode switch or black flash (`WindowMode`)
-- starts at the resolution of your desktop; a resolution picked in the game's menu is kept (`DesktopResolution`)
-- the game's own 30 fps frame limiter and its 14 ms wait per frame (~71 fps at most) are turned off (`NoFrameLimiter`)
-- precise frame cap: automatic (monitor refresh rate), a fixed value or no cap (`FpsCap`)
-- loading screens no longer wait for the monitor: a new game starts several times faster
+*The same drive at 30 and at 120 fps, shown at half speed.*
 
-**Controls**
-- keyboard, mouse buttons and wheel followed on every frame: no late or lost press
-- with a frame cap, each frame starts as late as possible, so that it shows your latest move (`FastControls`)
+## What you get
 
-**Simulation / rendering split**
-- game logic at a fixed rate (`LogicHz`, 20 to 30, 30 by default), each step simulating exactly the same time (`FixedStep`)
-- interpolation between two simulation steps (`Interpolate`) of:
-  - the camera, in game and in cutscenes (camera cuts are detected and not blended)
-  - vehicles and their parts: wheels, doors, suspension, bike handlebars and forks (`VehicleParts`)
-  - peds and their skeleton animations, with smooth real-time shadows (`PedSkeleton`)
-  - objects and cutscene characters with the props they hold (`CutsceneSkeleton`)
+- **A smooth picture**: camera, cars, people, cutscenes, shadows, water, weather, particles, radar...
+- **The original physics**: cars, bikes, swimming and jumps behave as at 30 fps, whatever your frame rate.
+- **Fast controls**: the mouse, the keyboard and the camera answer on every frame.
+- **Faster loading**: the loading screens no longer wait for the monitor.
+- **Borderless window**: instant Alt+Tab, at the resolution and refresh rate of your monitor.
+- **Works with other mods**: any ASI loader, SilentPatch, DXVK, limit adjusters, big mod packs.
 
-**Fixes for the game systems that expected one drawn frame per simulation step**
-- water drawn and animated on every frame, no blinking sea (`WaterFix`)
-- vehicle and ped physics untouched by the extra drawn frames: no rear axle wobble, no icy sand (`VehicleGuard`)
-- blood pools and other fixed shadows kept between steps (`StaticShadowFix`)
-- particles (smoke, sparks...) and broken object pieces animated on every frame (`SmoothFx`)
-- headlight patches of AI cars on the ground recomputed every frame (`SmoothCarLights`)
-- car shadows follow the cars on every frame: simple shadows at low visual FX (`SmoothCarShadows`), shadow volumes of cars, bikes and BMX at medium and above (`CarStencilEachFrame`)
-- sea waves and the spin of weapons/pickups on the ground follow the drawn frames (`SmoothClock`)
-- moving fog drifts at the game's speed whatever the frame rate (`SmoothFog`)
-- also smooth on every frame: camera zoom, mirrors, the sky, birds, helicopter searchlights, broken glass, fire truck water jets, props held by peds
-- sparks, wheel dust and debris come out as a steady stream that follows the car, not as one burst per simulation step; spark streaks no longer stretch when the camera turns (`SmoothSparks`)
-- rain, heat haze, the fade-in of loaded models, water cannon spray, lens flares, plane trails, clouds, mission timer flashes and the lock-on triangles run at the game's speed whatever the frame rate (`EffectTiming`)
-- the sun and the shadows it casts move smoothly as the time of day passes (`SmoothSun`)
-- map models and LODs loaded from disk as fast as in the original game (`StreamEveryFrame`)
-
-**Extras**
-- the broken street lamps, mostly in Las Venturas, can stay lit instead of flickering like in the original game
-  (`SteadyStreetLamps`, off by default)
-
-**Performance**
-- sounds updated once per simulation step like the original game, on the frame after the step, instead of on every drawn frame: 1-2 ms saved per frame in dense traffic (`AudioAtLogicRate`)
-
-**Developer tools**
-- in-game developer menu, off by default (`DevMenu=1`), on **F9** or another key (`DevMenuKey`): toggle every feature
-  live and save the settings to the ini
-- log file (`Log`) and optional telemetry CSV with FPS, frame times, the time of each step of the frame and the time spent in the mod (`Telemetry`, off by default)
-
-Every option is explained in [Renewed120.ini](Renewed120.ini). Changes per version: [CHANGELOG.md](CHANGELOG.md).
-
-## Requirements
-
-- GTA San Andreas **1.0 US** exe (the memory addresses are for that version only: with another exe, such as the
-  Steam one, the mod says so when the game starts and does nothing)
-- any ASI loader: [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader), Silent's ASI Loader...
-- works alongside SilentPatch, DXVK (d3d9) and limit adjusters such as fastman92's (raised limits are followed
-  automatically)
-- turns off Framerate Vigilante when it finds it: it is not needed with this mod (`DisableFramerateVigilante`)
+The goal is to stay as close as possible to the original game: the mod does not change how it plays.
 
 ## Install
 
-Download the zip from the [releases](https://github.com/rxmii6z/Renewed120/releases) and extract `Renewed120.asi` and
-`Renewed120.ini` next to `gta_sa.exe`.
+1. You need GTA San Andreas **1.0 US** and an ASI loader, such as
+   [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) or Silent's ASI Loader.
+2. Download the zip from the [releases](https://github.com/rxmii6z/Renewed120/releases/latest).
+3. Extract `Renewed120.asi` and `Renewed120.ini` next to `gta_sa.exe`, or in the `scripts` folder.
 
-## Troubleshooting
+That's all: the default settings are good for everyone. With another version of the game (Steam for example), the mod says
+so at startup and does nothing.
 
-- **No frame cap, "0 fps" in the developer menu, the window not borderless**: if a 16-bit video mode was ever picked
-  in the game's menu, Windows may add the compatibility fix `DWM8And16BitMitigation` to `gta_sa.exe`. It does not show
-  in the exe's Properties > Compatibility tab, but it takes over Direct3D's device creation. The mod still hooks the
-  frame cap afterwards (the log says `Present hooked afterwards`), but the borderless window and refresh rate are not
-  applied. To remove it, run in PowerShell (the second command as administrator), with the path of your `gta_sa.exe`:
+## Settings
 
-  ```powershell
-  Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers' -Name 'C:\Games\GTA San Andreas\gta_sa.exe'
-  Remove-ItemProperty -Path 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers' -Name 'C:\Games\GTA San Andreas\gta_sa.exe'
-  ```
+Everything is explained in [Renewed120.ini](Renewed120.ini). The ones you may want to change:
 
-  Then keep to 32-bit video modes in the game's menu.
+| Setting | Default | What it does |
+|---|---|---|
+| `FpsCap` | `0` | `0` = same as your monitor, `-1` = no limit, or any number such as `144` |
+| `VSync` | `0` | `1` = no screen tearing, but slightly slower controls |
+| `WindowMode` | `1` | `1` = borderless window, `0` = real fullscreen |
+| `DesktopResolution` | `1` | start at the resolution of your desktop |
+| `SteadyStreetLamps` | `0` | `1` = the broken street lamps of Las Venturas stay lit instead of flickering |
+| `DevMenu` | `0` | `1` = developer menu on F9 |
 
-## Video
+## Developer menu
 
-Short video presenting the project: https://www.youtube.com/watch?v=uPssjMR5gXg
+Set `DevMenu=1` in the ini, then press **F9** in the game. It shows the real frame rate and the steps of the game per
+second, and turns each part of the mod on or off while you play.
+
+![The developer menu in Las Venturas](docs/dev-menu.jpg)
+
+| Key | Action |
+|---|---|
+| F9 (`DevMenuKey`) | open or close the menu |
+| Page Up / Page Down | choose a line |
+| Home / End | change it |
+
+Changes are lost when you close the game, unless you choose **Save to ini**.
+
+It is also the best way to see what the mod does. The original game draws the sea only once per step: turn **Water fix**
+off at 144 fps, and the sea is missing from most of the frames.
+
+![The sea with Water fix on, and a frame without the sea when it is off](docs/water-fix.jpg)
+
+Two more tools for bug reports and stutters:
+- `Log=1` (on by default) writes `Renewed120.log`
+- `Telemetry=1` writes `Renewed120.telemetry.csv`: the time of every frame, step by step
+
+## How it works
+
+<details>
+<summary>The technical part</summary>
+
+The game's logic runs at a fixed rate (`LogicHz`, 30 by default) and each step simulates exactly the same time
+(`FixedStep`). The frames in between only draw: they show a blend of the last two steps, and everything is put back to
+its real place before the next step, so the simulation never sees it.
+
+**Blended between two steps**
+- the camera, in game and in cutscenes (camera cuts are detected and not blended)
+- vehicles and their parts: wheels, doors, suspension, handlebars and forks (`VehicleParts`)
+- people and their skeletons (`PedSkeleton`), cutscene characters and their props (`CutsceneSkeleton`)
+- objects, the sun and the shadows it casts (`SmoothSun`)
+
+**Fixed because the game expected one frame per step**
+- water drawn on every frame (`WaterFix`), waves and spinning pickups (`SmoothClock`), fog (`SmoothFog`)
+- vehicle and ped physics not touched by the extra frames (`VehicleGuard`)
+- smoke, fire, debris (`SmoothFx`), sparks, dust and blood (`SmoothSparks`)
+- rain, heat haze, lens flares, plane trails, clouds, timers and lock-on triangles at the right speed (`EffectTiming`)
+- fixed shadows and blood pools (`StaticShadowFix`), car shadows (`SmoothCarShadows`, `CarStencilEachFrame`), lights
+  (`LightsEveryFrame`, `SmoothCarLights`)
+
+**Frame rate and performance**
+- the game's 30 fps limiter and its 14 ms wait per frame are removed (`NoFrameLimiter`)
+- with a frame cap, each frame starts as late as possible to show your latest move (`FastControls`)
+- sounds are updated once per step, as in the original game: 1-2 ms saved per frame in dense traffic (`AudioAtLogicRate`)
+- the map is loaded on every frame (`StreamEveryFrame`)
+
+</details>
+
+## Problems?
+
+**The mod does nothing, and there is no `Renewed120.log`**: the ASI loader is missing, or does not read the folder where
+you put the mod.
+
+**Something looks wrong**: turn off the setting that matches it, in part 3 of the ini or in the developer menu, then
+[open an issue](https://github.com/rxmii6z/Renewed120/issues) with your `Renewed120.log` and the list of your mods.
+
+**The frame cap does not work with Widescreen Fix** (1.0.0): fixed in 1.0.1. With 1.0.0, set `SMAA = 0` in
+`GTASA.WidescreenFix.ini`, or use DXVK.
+
+**Framerate Vigilante**: not needed with this mod, which turns it off by itself (`DisableFramerateVigilante`).
+
+<details>
+<summary><b>No frame cap, "0 fps" in the developer menu, or the window is not borderless</b></summary>
+
+If a 16-bit video mode was ever picked in the game's menu, Windows may add the compatibility fix
+`DWM8And16BitMitigation` to `gta_sa.exe`. It does not show in Properties > Compatibility, but it takes over the creation
+of the Direct3D device. The log then says `Present hooked afterwards`.
+
+To remove it, run this in PowerShell (the second line as administrator), with the path of your `gta_sa.exe`:
+
+```powershell
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers' -Name 'C:\Games\GTA San Andreas\gta_sa.exe'
+Remove-ItemProperty -Path 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers' -Name 'C:\Games\GTA San Andreas\gta_sa.exe'
+```
+
+Then keep to 32-bit video modes in the game's menu.
+
+</details>
 
 ## Build
 
@@ -100,10 +145,13 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A Win32
 cmake --build build --config Release
 ```
 
-The plugin is written to `build/Release/Renewed120.asi`.
+The plugin is written to `build/Release/Renewed120.asi`. No game files are included in this repository.
 
-No game files are included in this repository.
+## Thanks
+
+To **Flatroon1**, whose reports on 0.83 and 0.9 led to many of the fixes, and to everyone who sent a bug report.
 
 ## License
 
-GPL-3.0. You can reuse and modify this code, but derived work must stay open source under the same license. See [LICENSE](LICENSE).
+GPL-3.0: you can reuse and modify this code, but derived work must stay open source under the same license. See
+[LICENSE](LICENSE).

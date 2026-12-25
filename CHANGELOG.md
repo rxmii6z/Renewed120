@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.1
+
+### Fixed
+- **No fps limit with Widescreen Fix**: with its SMAA option on and without DXVK, `FpsCap` had no effect, the developer
+  menu showed 0 fps and `FastControls` did nothing. Other mods that add screen effects could cause the same.
+- **Camera views skipped with mods that add their own camera key**: with `CameraEveryFrame=1`, one press of a key or a
+  mouse button could count several times, so some views never showed. One press counts once again.
+
 ## v1.0.0
 
 The compatibility release, and the biggest round of fixes so far.

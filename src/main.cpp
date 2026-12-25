@@ -3065,13 +3065,25 @@ void CameraEveryFrame() {
     }
     const bool tickFrame = !g_renderOnly;
     const MouseState tickMouse = n;
+    uint8_t* oldKeys = reinterpret_cast<uint8_t*>(ADDR_OldKeys);
+    MouseState& oldMouse = *reinterpret_cast<MouseState*>(ADDR_OldMouse);
+    static uint8_t saveKeys[SIZE_Keys];
+    const MouseState saveMouse = oldMouse;
     uint8_t oldState[0x30];
-    if (tickFrame) { if (!MouseCallRemoved()) n = g_mouseFresh; }   // the tick's own read: what was not shown yet
-    else {
+    if (tickFrame) {
+        if (!MouseCallRemoved()) {   // the moves of the tick's own read (what was not shown yet), its buttons as given
+            n = g_mouseFresh;
+            std::memcpy(&n, &tickMouse, offsetof(MouseState, z));
+        }
+    } else {
         ReadMouseBetweenTicks(n, pad);
-        // a button pressed at the last tick is "just pressed" until the next one: only the tick frame may see that
+        // What was pressed at the last tick is "just pressed" until the next one: only the tick frame may see that. The
+        // game's camera asks the pad only; the keys and the mouse buttons are for the mods that add a camera key.
         std::memcpy(oldState, pad + 0x30, 0x30);
         std::memcpy(pad + 0x30, pad, 0x30);
+        std::memcpy(saveKeys, oldKeys, SIZE_Keys);
+        std::memcpy(oldKeys, reinterpret_cast<const uint8_t*>(ADDR_NewKeys), SIZE_Keys);
+        oldMouse = n;
     }
     float& step = *reinterpret_cast<float*>(ADDR_TimeStepF);
     const float savedStep = step;
@@ -3108,7 +3120,11 @@ void CameraEveryFrame() {
     g_camRan = true;
     step = savedStep;
     if (tickFrame) n = tickMouse;
-    else std::memcpy(pad + 0x30, oldState, 0x30);
+    else {
+        std::memcpy(pad + 0x30, oldState, 0x30);
+        std::memcpy(oldKeys, saveKeys, SIZE_Keys);
+        oldMouse = saveMouse;
+    }
 }
 
 void __cdecl HookedConstructList() {
@@ -3507,8 +3523,9 @@ HRESULT WINAPI HookedCreateDevice(void* d3d, UINT adapter, UINT type, HWND wnd, 
 
 // Something else can take IDirect3D9::CreateDevice and call the real one directly (seen: a Windows compatibility fix on
 // gta_sa.exe, apphelp.dll). Checked on every frame until done: Present is hooked on the game's device.
+void KeepDeviceHooks();
 void LateHookDevice() {
-    if (g_origPresent) return;
+    if (g_origPresent) { KeepDeviceHooks(); return; }
     void* dev = GameDevice();
     const HWND wnd = GameWindow();
     if (!dev || !wnd) return;
@@ -3521,6 +3538,21 @@ void LateHookDevice() {
     g_gameWnd = wnd;
     ApplyFpsCap(wnd);
     Log("the game's device was created without the CreateDevice hook (another module took that call): Present hooked afterwards");
+}
+
+// Direct3D 9 can put its own functions back in the device's table when another mod uses effects (seen: the SMAA of
+// Widescreen Fix): the frame cap was lost. Hooked again only over the function we had replaced, never over another mod's.
+void KeepDeviceHooks() {
+    void* dev = GameDevice();
+    if (!dev) return;
+    const auto keep = [dev](int index, void* hook, void* orig) {
+        void* replaced = nullptr;
+        return orig && VTable(dev)[index] == orig && PatchVTable(dev, index, hook, &replaced);
+    };
+    const bool present = keep(VT_Present, reinterpret_cast<void*>(&HookedPresent), reinterpret_cast<void*>(g_origPresent));
+    const bool reset = keep(VT_Reset, reinterpret_cast<void*>(&HookedReset), reinterpret_cast<void*>(g_origReset));
+    static bool logged = false;
+    if ((present || reset) && !logged) { logged = true; Log("Direct3D removed the Present/Reset hooks (another mod's effects): put back"); }
 }
 
 // RwEngineStart makes the game's device with the Direct3D object RwEngineOpen made before. The startup hook is in the
@@ -3817,7 +3849,7 @@ void Init(HMODULE self) {
                      reinterpret_cast<void**>(&g_origCreateDevice))) { Log("failed to hook CreateDevice"); return; }
     if (!HookCall(SITE_EngineStart, reinterpret_cast<void*>(&HookedEngineStart), reinterpret_cast<void**>(&g_origEngineStart), EXPECT_EngineStart))
         Log("RwEngineStart hook failed: the game's own Direct3D object is not checked before its device is made");
-    Log("Renewed120 v1.0.0 ready (RefreshRateFix=%d ForceHz=%d Telemetry=%d)", g_fixRefresh, g_forceHz, g_telemetry);
+    Log("Renewed120 v1.0.1 ready (RefreshRateFix=%d ForceHz=%d Telemetry=%d)", g_fixRefresh, g_forceHz, g_telemetry);
 }
 
 }  // namespace
