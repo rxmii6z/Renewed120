@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.2
+
+### Fixed
+- **Zoomed picture that goes over the edges of the screen**: in the borderless window (the default), without DXVK, when
+  the display scale of Windows is above 100% (often 125% or 150% on a laptop).
+
 ## v1.0.1
 
 ### Fixed

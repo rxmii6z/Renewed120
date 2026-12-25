@@ -170,6 +170,20 @@ void Fix(UINT adapter, PresentParams* pp, const char* where) {
         pp->BackBufferWidth, pp->BackBufferHeight, before, pp->FullScreen_RefreshRateInHz);
 }
 
+// With a Windows display scale (125%...), Windows enlarges the window of a game that does not say it handles it: the
+// borderless window went over the edges of the screen. The main thread alone when the process cannot be changed any more.
+void UseRealPixels() {
+    const HMODULE user = GetModuleHandleW(L"user32.dll");
+    if (!user) return;
+    using ProcessFn = BOOL(WINAPI*)(HANDLE);
+    using ThreadFn = HANDLE(WINAPI*)(HANDLE);
+    using OldFn = BOOL(WINAPI*)();
+    const HANDLE perMonitor = reinterpret_cast<HANDLE>(-3);   // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE
+    if (const auto f = reinterpret_cast<ProcessFn>(GetProcAddress(user, "SetProcessDpiAwarenessContext")); f && f(perMonitor)) return;
+    if (const auto f = reinterpret_cast<ThreadFn>(GetProcAddress(user, "SetThreadDpiAwarenessContext")); f && f(perMonitor)) return;
+    if (const auto f = reinterpret_cast<OldFn>(GetProcAddress(user, "SetProcessDPIAware"))) f();   // before Windows 10
+}
+
 // After the device exists/was reset: restyle the window (must run after the D3D call, which may touch it).
 int g_bx, g_by, g_bw, g_bh; HWND g_bwnd = nullptr;
 void ApplyBorderless(HWND wnd, const PresentParams* pp) {
@@ -3832,6 +3846,7 @@ void Init(HMODULE self) {
     if (GetPrivateProfileIntW(L"Renewed120", L"SteadyStreetLamps", 0, ini) != 0) PatchSteadyLamps();
     g_forceHz = static_cast<int>(GetPrivateProfileIntW(L"Renewed120", L"ForceHz", 0, ini));
     g_windowMode = static_cast<int>(GetPrivateProfileIntW(L"Renewed120", L"WindowMode", 1, ini));
+    if (g_windowMode == 1) UseRealPixels();
     Interp::SetVehicleParts(GetPrivateProfileIntW(L"Renewed120", L"VehicleParts", 1, ini) != 0);
     Interp::SetPedSkeleton(GetPrivateProfileIntW(L"Renewed120", L"PedSkeleton", 1, ini) != 0);
     Interp::SetCutsceneSkeleton(GetPrivateProfileIntW(L"Renewed120", L"CutsceneSkeleton", 1, ini) != 0);
@@ -3849,7 +3864,7 @@ void Init(HMODULE self) {
                      reinterpret_cast<void**>(&g_origCreateDevice))) { Log("failed to hook CreateDevice"); return; }
     if (!HookCall(SITE_EngineStart, reinterpret_cast<void*>(&HookedEngineStart), reinterpret_cast<void**>(&g_origEngineStart), EXPECT_EngineStart))
         Log("RwEngineStart hook failed: the game's own Direct3D object is not checked before its device is made");
-    Log("Renewed120 v1.0.1 ready (RefreshRateFix=%d ForceHz=%d Telemetry=%d)", g_fixRefresh, g_forceHz, g_telemetry);
+    Log("Renewed120 v1.0.2 ready (RefreshRateFix=%d ForceHz=%d Telemetry=%d)", g_fixRefresh, g_forceHz, g_telemetry);
 }
 
 }  // namespace
